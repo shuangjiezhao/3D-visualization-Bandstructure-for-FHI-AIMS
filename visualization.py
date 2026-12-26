@@ -5,6 +5,15 @@ import matplotlib as mpl
 # GUI mode selection - MUST BE SET BEFORE IMPORTING pyplot
 GUI_MODE = True  # Set to True for interactive GUI, False for saving figures
 
+if GUI_MODE:
+    # Without a display (for example on a cluster) save the figures instead of stopping
+    try:
+        import tkinter as tk
+        tk.Tk().destroy()
+    except Exception as e:
+        print(f"Cannot open a window ({e}). Saving the figures instead, as with GUI_MODE = False.")
+        GUI_MODE = False
+
 if not GUI_MODE:
     mpl.use('Agg')  # Silent mode for saving
 else:
@@ -22,7 +31,6 @@ import warnings
 # For GUI mode
 if GUI_MODE:
     from matplotlib.widgets import Button
-    import tkinter as tk
     from tkinter import filedialog, messagebox, simpledialog
 
 # ============= USER CONTROL PARAMETERS =============
@@ -42,7 +50,12 @@ KY_RANGE = None  # Example: (0.28, 0.38) to limit ky from 0.28 to 0.38
 Z_RANGE = (-0.8,0.8)  # Example: (-0.5, 0.7) to limit energy from -0.5 to 0.7 eV
 Z_TICK_STEP = 0.3  # Example: 0.2 for ticks every 0.2 eV (None for automatic)
 Z_TICK_DECIMALS = 1  # Number of decimal places for energy tick labels
-# Note: Z_TICK_STEP of 0.1 gives ticks at -0.5, -0.4, -0.3, ... 0.6, 0.7 if Z_RANGE=(-0.5, 0.7)
+# Note: ticks are multiples of Z_TICK_STEP, so 0 is always a tick when it is in range.
+#       Z_TICK_STEP of 0.2 gives -0.4, -0.2, 0.0, 0.2, 0.4, 0.6 if Z_RANGE=(-0.5, 0.7)
+
+# Axis labels. KX.grd and KY.grd hold fractional coordinates, that is, multiples of the
+# reciprocal lattice vectors b1 and b2. Change the labels if your files hold other units.
+K_LABELS = (r'$k_1$ (units of $b_1$)', r'$k_2$ (units of $b_2$)')
 
 # ============= MODIFIED SETTINGS FOR SHARP DIRAC CONES =============
 SMOOTHING_METHOD = 1  # Sharp-preserving bilateral filter
@@ -70,43 +83,70 @@ try:
     print("Successfully loaded data files")
 except Exception as e:
     print(f"Failed to open grds: {e}")
-    exit()
+    raise SystemExit(1)
 
 print(f"\nInitial data shapes:")
 print(f"kx: {kx_mesh.shape}, ky: {ky_mesh.shape}")
 print(f"VBM: {VBM_mesh.shape}, CBM: {CBM_mesh.shape}")
 
-# If data is 1D, reshape to 2D
+def is_mesh_along_axes(kx, ky):
+    """True for a 2D mesh with kx increasing along the columns and ky along the rows"""
+    return (kx.ndim == 2 and min(kx.shape) > 1
+            and np.allclose(kx, kx[:1], atol=1e-6) and np.allclose(ky, ky[:, :1], atol=1e-6)
+            and np.all(np.diff(kx[0]) > 0) and np.all(np.diff(ky[:, 0]) > 0))
+
+def find_mesh_order(kx, ky):
+    """Find how a 1D list of k-points fits on a 2D mesh.
+
+    Returns (order, shape) so that kx[order].reshape(shape) is a proper mesh, or None when
+    the points are not one mesh, for example a coarse mesh plus a refined region.
+    """
+    n = len(kx)
+
+    # Mesh along the two axes, in any order and with any spacing
+    kx_lines, col = np.unique(np.round(kx, 6), return_inverse=True)
+    ky_lines, row = np.unique(np.round(ky, 6), return_inverse=True)
+    if min(len(kx_lines), len(ky_lines)) > 1 and len(kx_lines) * len(ky_lines) == n:
+        cell = row * len(kx_lines) + col
+        if len(np.unique(cell)) == n:
+            return np.argsort(cell), (len(ky_lines), len(kx_lines))
+
+    # Evenly spaced but skewed mesh, listed row by row
+    tolerance = 1e-3 * max(np.ptp(kx), np.ptp(ky))
+    for rows in range(2, n // 2 + 1):
+        if n % rows:
+            continue
+        shape = (rows, n // rows)
+        even = True
+        for k in (kx.reshape(shape), ky.reshape(shape)):
+            plane = (k[0, 0] + np.arange(shape[0])[:, None] * (k[1, 0] - k[0, 0])
+                     + np.arange(shape[1]) * (k[0, 1] - k[0, 0]))
+            even = even and np.abs(k - plane).max() < tolerance
+        if even:
+            return np.arange(n), shape
+
+    return None
+
+# If data is 1D, arrange it on its mesh
+SCATTERED = False  # True when the k-points do not form one mesh
 if kx_mesh.ndim == 1:
     n_points = len(kx_mesh)
-    # Find best factorization
-    factors = []
-    for i in range(1, int(np.sqrt(n_points)) + 1):
-        if n_points % i == 0:
-            factors.append((i, n_points // i))
-    
-    # Choose factorization closest to square
-    best_diff = float('inf')
-    nk1, nk2 = 1, n_points
-    for f1, f2 in factors:
-        diff = abs(f1 - f2)
-        if diff < best_diff:
-            best_diff = diff
-            nk1, nk2 = f1, f2
-    
-    print(f"Reshaping 1D data ({n_points} points) to {nk1}x{nk2} grid")
-    
-    try:
-        kx_mesh = kx_mesh.reshape(nk1, nk2)
-        ky_mesh = ky_mesh.reshape(nk1, nk2)
-        VBM_mesh = VBM_mesh.reshape(nk1, nk2)
-        CBM_mesh = CBM_mesh.reshape(nk1, nk2)
-    except:
-        # Try transposed dimensions
-        kx_mesh = kx_mesh.reshape(nk2, nk1)
-        ky_mesh = ky_mesh.reshape(nk2, nk1)
-        VBM_mesh = VBM_mesh.reshape(nk2, nk1)
-        CBM_mesh = CBM_mesh.reshape(nk2, nk1)
+    mesh_order = find_mesh_order(kx_mesh, ky_mesh)
+    if mesh_order is not None:
+        order, mesh_shape = mesh_order
+        print(f"Arranging 1D data ({n_points} points) on its {mesh_shape[0]}x{mesh_shape[1]} grid")
+        kx_mesh, ky_mesh, VBM_mesh, CBM_mesh = (
+            data[order].reshape(mesh_shape) for data in (kx_mesh, ky_mesh, VBM_mesh, CBM_mesh))
+    else:
+        SCATTERED = True
+        print(f"The {n_points} k-points do not form a single mesh (for example, a refined region was added).")
+        print("The surfaces are interpolated from the individual points.")
+        if SMOOTHING_METHOD != 0:
+            print("Smoothing is skipped, because it needs neighbors on a mesh.")
+            SMOOTHING_METHOD = 0
+        if INTERPOLATION_FACTOR <= 1:
+            INTERPOLATION_FACTOR = 8
+            print(f"Using INTERPOLATION_FACTOR = {INTERPOLATION_FACTOR}, because these points cannot be drawn directly.")
 
 print(f"\nFinal data shapes:")
 print(f"kx: {kx_mesh.shape}, ky: {ky_mesh.shape}")
@@ -128,7 +168,12 @@ original_vbm_max = VBM_original.max()
 original_cbm_min = CBM_original.min()
 original_gap = original_cbm_min - original_vbm_max
 
+# k-points of the band edges. The drawn surfaces pass exactly through these points.
+vbm_edge_k = (kx_original.flat[np.argmax(VBM_original)], ky_original.flat[np.argmax(VBM_original)])
+cbm_edge_k = (kx_original.flat[np.argmin(CBM_original)], ky_original.flat[np.argmin(CBM_original)])
+
 print(f"\nOriginal band gap: {original_gap:.6f} eV ({original_gap*1000:.3f} meV)")
+print(f"  VBM at k=({vbm_edge_k[0]:.4f}, {vbm_edge_k[1]:.4f}), CBM at k=({cbm_edge_k[0]:.4f}, {cbm_edge_k[1]:.4f})")
 
 def detect_cone_tips(data, is_maximum=True):
     """Detect exact Dirac cone tips (extrema) and their immediate neighborhood"""
@@ -279,83 +324,55 @@ def anisotropic_diffusion_with_protection(data, protection_mask, iterations=4, k
     
     return result
 
-def edge_aware_interpolation(kx_old, ky_old, data_old, new_shape, method='cubic'):
-    """Advanced edge-aware interpolation with improved edge handling to prevent artifacts"""
-    
-    # Create target grid
-    kx_min, kx_max = kx_old.min(), kx_old.max()
-    ky_min, ky_max = ky_old.min(), ky_old.max()
-    
-    # Add small margin to prevent edge issues
-    margin_x = 0.02 * (kx_max - kx_min)
-    margin_y = 0.02 * (ky_max - ky_min)
-    
-    kx_fine = np.linspace(kx_min + margin_x, kx_max - margin_x, new_shape[1])
-    ky_fine = np.linspace(ky_min + margin_y, ky_max - margin_y, new_shape[0])
+def refine_lines(lines, factor):
+    """Split every interval between the sorted grid lines into factor parts"""
+    fine = np.interp(np.arange((len(lines) - 1) * factor + 1) / factor, np.arange(len(lines)), lines)
+    fine[::factor] = lines
+    return fine
+
+def add_grid_lines(lines, values):
+    """Move the nearest inner grid line onto each value inside the range, or add a line for it"""
+    lines = lines.copy()
+    placed = {0, len(lines) - 1}
+    added = []
+    for value in values:
+        nearest = int(np.argmin(np.abs(lines - value)))
+        if not lines[0] < value < lines[-1] or np.abs(lines[nearest] - value) < 1e-9:
+            placed.add(nearest)
+        elif nearest in placed:
+            added.append(value)
+        else:
+            lines[nearest] = value
+            placed.add(nearest)
+    return np.unique(np.concatenate((lines, added)))
+
+def edge_aware_interpolation(kx_old, ky_old, data_old, new_shape, method='cubic', keep_k=()):
+    """Interpolate a band onto a fine grid that covers the full k-range.
+
+    A mesh along the axes is refined interval by interval, so all computed points stay on the
+    fine grid. Otherwise the grid is evenly spaced. It always gets lines through the k-points in
+    keep_k and through 0, so that the surface reaches the computed values there. Points outside
+    the sampled region are NaN.
+    """
+    if is_mesh_along_axes(kx_old, ky_old):
+        # The computed points are on these lines already; only 0 can be missing
+        kx_fine = refine_lines(kx_old[0], new_shape[1] // kx_old.shape[1])
+        ky_fine = refine_lines(ky_old[:, 0], new_shape[0] // ky_old.shape[0])
+        if kx_fine[0] < 0 < kx_fine[-1]:
+            kx_fine = np.union1d(kx_fine, [0.0])
+        if ky_fine[0] < 0 < ky_fine[-1]:
+            ky_fine = np.union1d(ky_fine, [0.0])
+    else:
+        kx_fine = np.linspace(kx_old.min(), kx_old.max(), new_shape[1])
+        ky_fine = np.linspace(ky_old.min(), ky_old.max(), new_shape[0])
+        kx_fine = add_grid_lines(kx_fine, [0.0] + [k[0] for k in keep_k])
+        ky_fine = add_grid_lines(ky_fine, [0.0] + [k[1] for k in keep_k])
     kx_mesh_fine, ky_mesh_fine = np.meshgrid(kx_fine, ky_fine)
     
-    # Step 1: High-quality cubic interpolation
     points_old = np.column_stack((kx_old.ravel(), ky_old.ravel()))
-    points_fine = np.column_stack((kx_mesh_fine.ravel(), ky_mesh_fine.ravel()))
+    data_fine = griddata(points_old, data_old.ravel(), (kx_mesh_fine, ky_mesh_fine),
+                         method=method, fill_value=np.nan)
     
-    # Use cubic interpolation first
-    data_fine = griddata(points_old, data_old.ravel(), points_fine, 
-                        method='cubic', fill_value=np.nan)
-    
-    # Step 2: Fill NaN regions with linear interpolation (smoother than nearest neighbor)
-    nan_mask = np.isnan(data_fine)
-    if np.any(nan_mask):
-        # Calculate distances to original points
-        distances_to_data = cdist(points_fine[nan_mask], points_old)
-        min_distances = np.min(distances_to_data, axis=1)
-        
-        # Only fill points that are reasonably close to original data
-        close_threshold = 0.15 * min(kx_max - kx_min, ky_max - ky_min)
-        close_mask = min_distances < close_threshold
-        
-        if np.any(close_mask):
-            nan_indices = np.where(nan_mask)[0]
-            close_nan_indices = nan_indices[close_mask]
-            
-            # Use linear interpolation for smoother edges
-            linear_fill = griddata(points_old, data_old.ravel(), 
-                                 points_fine[close_nan_indices], method='linear', 
-                                 fill_value=np.nan)
-            data_fine[close_nan_indices] = linear_fill
-            
-            # For any remaining NaN, use nearest neighbor with distance weighting
-            still_nan_mask = np.isnan(data_fine)
-            if np.any(still_nan_mask):
-                still_nan_indices = np.where(still_nan_mask)[0]
-                for idx in still_nan_indices:
-                    point = points_fine[idx]
-                    # Find closest original points
-                    distances = cdist([point], points_old)[0]
-                    closest_indices = np.argsort(distances)[:5]  # Use 5 closest points
-                    weights = 1.0 / (distances[closest_indices] + 1e-10)
-                    weights = weights / np.sum(weights)
-                    
-                    # Weighted average of closest points
-                    data_fine[idx] = np.sum(weights * data_old.ravel()[closest_indices])
-    
-    # Reshape result
-    data_fine = data_fine.reshape(new_shape)
-    
-    # Step 3: Apply very gentle smoothing only near edges to reduce artifacts
-    # Identify edge regions
-    edge_mask = np.zeros_like(data_fine, dtype=bool)
-    edge_mask[0, :] = edge_mask[-1, :] = edge_mask[:, 0] = edge_mask[:, -1] = True
-    
-    # Expand edge region slightly
-    for _ in range(3):
-        edge_mask = binary_dilation(edge_mask, structure=np.ones((3,3)))
-    
-    # Apply very light smoothing only to edge regions
-    if np.any(edge_mask):
-        smoothed = gaussian_filter(data_fine, sigma=0.8)
-        data_fine[edge_mask] = 0.7 * data_fine[edge_mask] + 0.3 * smoothed[edge_mask]
-    
-    # Create validity mask - more conservative
     validity_mask = ~np.isnan(data_fine)
     
     return kx_mesh_fine, ky_mesh_fine, data_fine, validity_mask
@@ -439,19 +456,23 @@ if INTERPOLATION_FACTOR > 1:
         print("     Recommended: Use 8-16x for final plots, 2-4x for testing.")
     
     original_shape = kx_mesh.shape
+    if SCATTERED:
+        side = int(np.ceil(np.sqrt(kx_mesh.size)))
+        original_shape = (side, side)
     new_shape = (original_shape[0] * INTERPOLATION_FACTOR,
                  original_shape[1] * INTERPOLATION_FACTOR)
     
-    print(f"  Original grid: {original_shape} → New grid: {new_shape}")
+    if SCATTERED:
+        print(f"  {kx_mesh.size} separate k-points → New grid: {new_shape}")
+    else:
+        print(f"  Original grid: {original_shape} → New grid: {new_shape}")
     
     # Interpolate both bands with advanced edge-aware method
     kx_mesh, ky_mesh, VBM_mesh, vbm_validity = edge_aware_interpolation(
-        kx_mesh, ky_mesh, VBM_mesh, new_shape, method='cubic')
+        kx_mesh, ky_mesh, VBM_mesh, new_shape, method='cubic', keep_k=(vbm_edge_k, cbm_edge_k))
     
     _, _, CBM_mesh, cbm_validity = edge_aware_interpolation(
-        kx_original, ky_original, CBM_mesh, new_shape, method='cubic')
-    
-    print("  Using edge-aware interpolation for smooth boundaries")
+        kx_original, ky_original, CBM_mesh, new_shape, method='cubic', keep_k=(vbm_edge_k, cbm_edge_k))
     
     # Combine validity masks - only show regions that are valid for both bands
     combined_validity = vbm_validity & cbm_validity
@@ -462,35 +483,16 @@ if INTERPOLATION_FACTOR > 1:
     
     print(f"  Valid interpolation region: {np.sum(combined_validity)}/{combined_validity.size} points ({100*np.sum(combined_validity)/combined_validity.size:.1f}%)")
     
-    # Preserve exact extrema after interpolation
-    if PROTECT_CONE_TIPS and SMOOTHING_METHOD > 0:
-        # Only preserve extrema in valid regions
-        valid_vbm = VBM_mesh[~np.isnan(VBM_mesh)]
-        valid_cbm = CBM_mesh[~np.isnan(CBM_mesh)]
-        
-        if len(valid_vbm) > 0 and len(valid_cbm) > 0:
-            vbm_shift = original_vbm_max - np.nanmax(VBM_mesh)
-            cbm_shift = original_cbm_min - np.nanmin(CBM_mesh)
-            
-            if abs(vbm_shift) > 1e-9:
-                VBM_mesh[~np.isnan(VBM_mesh)] += vbm_shift
-            if abs(cbm_shift) > 1e-9:
-                CBM_mesh[~np.isnan(CBM_mesh)] += cbm_shift
-                
-            print(f"  Extrema preserved after interpolation")
-        else:
-            print("  WARNING: No valid regions found after interpolation!")
-    
     print(f"  Final grid size: {kx_mesh.shape}")
 
-# Final band gap check
+# Compare the drawn surfaces with the computed energies
 final_vbm_max = np.nanmax(VBM_mesh)
 final_cbm_min = np.nanmin(CBM_mesh)
 final_gap = final_cbm_min - final_vbm_max
 gap_change = (final_gap - original_gap) * 1000  # in meV
 
-print(f"\nFinal band gap: {final_gap:.6f} eV ({final_gap*1000:.3f} meV)")
-print(f"Gap change: {gap_change:+.3f} meV")
+print(f"\nBand gap at the computed k-points: {original_gap:.6f} eV ({original_gap*1000:.3f} meV)")
+print(f"Band gap of the drawn surfaces:    {final_gap:.6f} eV ({final_gap*1000:.3f} meV), {gap_change:+.3f} meV")
 
 # Check for data validity
 vbm_valid_points = np.sum(~np.isnan(VBM_mesh))
@@ -501,11 +503,8 @@ if vbm_valid_points < total_points or cbm_valid_points < total_points:
     print(f"Data validity: VBM {vbm_valid_points}/{total_points} ({100*vbm_valid_points/total_points:.1f}%), CBM {cbm_valid_points}/{total_points} ({100*cbm_valid_points/total_points:.1f}%)")
 
 if abs(gap_change) > 0.05:
-    print("WARNING: Significant band gap change detected!")
-elif abs(gap_change) > 0.01:
-    print("Minor band gap change - check if acceptable")
-else:
-    print("Band gap excellently preserved")
+    print("The surfaces peak between the computed k-points. Report the gap at the computed k-points,")
+    print("and add k-points near the band edge if the difference matters.")
 
 # Enhanced plotting for PUBLICATION QUALITY
 fermi_level = 0.0
@@ -529,6 +528,46 @@ font = {'family': 'sans-serif', 'color': 'black', 'weight': 'normal', 'size': 14
 # Publication-quality colormap settings
 cmap_vbm = plt.cm.Blues_r
 cmap_cbm = plt.cm.Reds
+
+def create_ticks(data_min, data_max, step=None):
+    """Ticks at multiples of step, or at round values if step is None or does not give 3 to 16 ticks"""
+    if step is not None:
+        first = int(np.ceil(data_min / step - 1e-6))
+        last = int(np.floor(data_max / step + 1e-6))
+        if 2 <= last - first <= 15:
+            return np.arange(first, last + 1) * step
+    tolerance = 1e-6 * (data_max - data_min)
+    ticks = MaxNLocator(nbins=5, steps=[1, 2, 2.5, 5, 10]).tick_values(data_min, data_max)
+    return ticks[(ticks >= data_min - tolerance) & (ticks <= data_max + tolerance)]
+
+def format_ticks(ticks, decimals):
+    """Tick labels with at least the given decimals, and more where rounding would change a value"""
+    while decimals < 6 and np.any(np.abs(np.round(ticks, decimals) - ticks) > 1e-6):
+        decimals += 1
+    return [f'{round(tick, decimals) + 0.0:.{decimals}f}' for tick in ticks]
+
+def set_ticks(ax, kx_limits, ky_limits, z_limits):
+    """Set the ticks and labels of all three axes for the given ranges"""
+    kx_ticks = create_ticks(*kx_limits, 0.1)
+    ky_ticks = create_ticks(*ky_limits, 0.1)
+    z_ticks = create_ticks(*z_limits, Z_TICK_STEP)
+    ax.set_xticks(kx_ticks, format_ticks(kx_ticks, 1))
+    ax.set_yticks(ky_ticks, format_ticks(ky_ticks, 1))
+    ax.set_zticks(z_ticks, format_ticks(z_ticks, Z_TICK_DECIMALS))
+
+def color_range(drawn, full):
+    """Spread the colors over the energies that are drawn, not over those cut off by Z_RANGE"""
+    band = full if np.all(np.isnan(drawn)) else drawn
+    return mpl.colors.Normalize(np.nanmin(band), np.nanmax(band))
+
+def select_drawn_lines(lines, limits, stride, keep):
+    """Indices of the grid lines to draw: every stride-th line in range, the last one, and those in keep"""
+    inside = np.where((lines >= limits[0] - 1e-9) & (lines <= limits[1] + 1e-9))[0]
+    if len(inside) < 2:
+        raise ValueError(f"No k-points between {limits[0]} and {limits[1]}. The data covers "
+                         f"{lines[0]:.3f} to {lines[-1]:.3f}. Check KX_RANGE and KY_RANGE.")
+    kept = [i for i in inside if np.abs(np.asarray(keep) - lines[i]).min() < 1e-9]
+    return np.unique(np.concatenate((inside[::stride], inside[-1:], np.array(kept, dtype=int))))
 
 def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
     """Create publication-quality 3D subplot with proper tick alignment and gamma point"""
@@ -579,43 +618,33 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
         }
     
     # Apply k-space range limits if specified
-    if KX_RANGE is not None or KY_RANGE is not None:
-        # Get current ranges
-        kx_min_data, kx_max_data = kx_mesh.min(), kx_mesh.max()
-        ky_min_data, ky_max_data = ky_mesh.min(), ky_mesh.max()
-        
-        # Apply user-specified ranges
-        if KX_RANGE is not None:
-            kx_min_plot, kx_max_plot = KX_RANGE
-            print(f"  Limiting kx range to [{kx_min_plot:.3f}, {kx_max_plot:.3f}]")
-        else:
-            kx_min_plot, kx_max_plot = kx_min_data, kx_max_data
-            
-        if KY_RANGE is not None:
-            ky_min_plot, ky_max_plot = KY_RANGE
-            print(f"  Limiting ky range to [{ky_min_plot:.3f}, {ky_max_plot:.3f}]")
-        else:
-            ky_min_plot, ky_max_plot = ky_min_data, ky_max_data
-        
-        # Create mask for data within the specified range
-        range_mask = ((kx_mesh >= kx_min_plot) & (kx_mesh <= kx_max_plot) & 
-                      (ky_mesh >= ky_min_plot) & (ky_mesh <= ky_max_plot))
-        
-        # Create masked arrays
-        kx_plot = np.ma.masked_where(~range_mask, kx_mesh)
-        ky_plot = np.ma.masked_where(~range_mask, ky_mesh)
-        VBM_plot = np.ma.masked_where(~range_mask, VBM_mesh)
-        CBM_plot = np.ma.masked_where(~range_mask, CBM_mesh)
+    kx_min_plot, kx_max_plot = KX_RANGE if KX_RANGE is not None else (kx_mesh.min(), kx_mesh.max())
+    ky_min_plot, ky_max_plot = KY_RANGE if KY_RANGE is not None else (ky_mesh.min(), ky_mesh.max())
+    if KX_RANGE is not None:
+        print(f"  Limiting kx range to [{kx_min_plot:.3f}, {kx_max_plot:.3f}]")
+    if KY_RANGE is not None:
+        print(f"  Limiting ky range to [{ky_min_plot:.3f}, {ky_max_plot:.3f}]")
+    
+    if is_mesh_along_axes(kx_mesh, ky_mesh):
+        # Choose the grid lines to draw here instead of with rstride and cstride, which could
+        # skip the lines through the band edges and cut off the tips of the cones
+        vbm_tip = np.unravel_index(np.nanargmax(VBM_mesh), VBM_mesh.shape)
+        cbm_tip = np.unravel_index(np.nanargmin(CBM_mesh), CBM_mesh.shape)
+        keep_kx = [0.0, vbm_edge_k[0], cbm_edge_k[0], kx_mesh[vbm_tip], kx_mesh[cbm_tip]]
+        keep_ky = [0.0, vbm_edge_k[1], cbm_edge_k[1], ky_mesh[vbm_tip], ky_mesh[cbm_tip]]
+        drawn = np.ix_(
+            select_drawn_lines(ky_mesh[:, 0], (ky_min_plot, ky_max_plot), plot_params['rstride'], keep_ky),
+            select_drawn_lines(kx_mesh[0], (kx_min_plot, kx_max_plot), plot_params['cstride'], keep_kx))
+        kx_plot, ky_plot = kx_mesh[drawn], ky_mesh[drawn]
+        VBM_plot, CBM_plot = VBM_mesh[drawn], CBM_mesh[drawn]
     else:
-        # Use full data range
-        kx_plot = kx_mesh
-        ky_plot = ky_mesh
-        VBM_plot = VBM_mesh
-        CBM_plot = CBM_mesh
-        kx_min_plot = kx_mesh.min()
-        kx_max_plot = kx_mesh.max()
-        ky_min_plot = ky_mesh.min()
-        ky_max_plot = ky_mesh.max()
+        # Skewed mesh drawn without interpolation
+        in_range = ((kx_mesh >= kx_min_plot) & (kx_mesh <= kx_max_plot) & 
+                    (ky_mesh >= ky_min_plot) & (ky_mesh <= ky_max_plot))
+        kx_plot, ky_plot = kx_mesh, ky_mesh
+        VBM_plot = np.where(in_range, VBM_mesh, np.nan)
+        CBM_plot = np.where(in_range, CBM_mesh, np.nan)
+    plot_params['rstride'] = plot_params['cstride'] = 1
     
     # Check for NaN values
     vbm_has_nan = np.any(np.isnan(VBM_plot))
@@ -624,16 +653,26 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
     if vbm_has_nan or cbm_has_nan:
         print(f"  Note: Masking invalid regions (VBM: {np.sum(np.isnan(VBM_plot))} NaN, CBM: {np.sum(np.isnan(CBM_plot))} NaN)")
     
+    # Leave out what lies outside the energy range, which would be drawn outside the box
+    VBM_drawn, CBM_drawn = VBM_plot, CBM_plot
+    if Z_RANGE is not None:
+        VBM_drawn = np.where((VBM_plot >= Z_RANGE[0]) & (VBM_plot <= Z_RANGE[1]), VBM_plot, np.nan)
+        CBM_drawn = np.where((CBM_plot >= Z_RANGE[0]) & (CBM_plot <= Z_RANGE[1]), CBM_plot, np.nan)
+        for name, band in (('VBM', VBM_drawn), ('CBM', CBM_drawn)):
+            if np.all(np.isnan(band)):
+                print(f"  WARNING: the {name} surface lies completely outside Z_RANGE = {Z_RANGE} and is not drawn.")
+                print("           Check Z_RANGE, and that the energies are relative to the Fermi level.")
+    
     # Plot surfaces with standard matplotlib rendering
-    surf_vbm = ax.plot_surface(kx_plot, ky_plot, VBM_plot, 
+    surf_vbm = ax.plot_surface(kx_plot, ky_plot, VBM_drawn, 
                               cmap=cmap_vbm,
-                              vmin=np.nanmin(VBM_plot), vmax=np.nanmax(VBM_plot),
+                              norm=color_range(VBM_drawn, VBM_plot),
                               clip_on=True,  # Clip to axis boundaries
                               **plot_params)
     
-    surf_cbm = ax.plot_surface(kx_plot, ky_plot, CBM_plot, 
+    surf_cbm = ax.plot_surface(kx_plot, ky_plot, CBM_drawn, 
                               cmap=cmap_cbm,
-                              vmin=np.nanmin(CBM_plot), vmax=np.nanmax(CBM_plot),
+                              norm=color_range(CBM_drawn, CBM_plot),
                               clip_on=True,  # Clip to axis boundaries
                               **plot_params)
     
@@ -669,52 +708,13 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
                 print(f"    Warning: Contour projection failed: {e}")
     
     # FIXED: Always show x-label, improved axis labels
-    ax.set_xlabel(r'$k_x$ (Å$^{-1}$)', fontdict=font, labelpad=10)
-    ax.set_ylabel(r'$k_y$ (Å$^{-1}$)', fontdict=font, labelpad=10)  
+    ax.set_xlabel(K_LABELS[0], fontdict=font, labelpad=10)
+    ax.set_ylabel(K_LABELS[1], fontdict=font, labelpad=10)  
     ax.set_zlabel(r'Energy (eV)', fontdict=font, labelpad=20)  # Increased labelpad to avoid overlap
     
     # Get data ranges for proper tick spacing
     z_min_val = min(np.nanmin(VBM_plot), np.nanmin(CBM_plot))
     z_max_val = max(np.nanmax(VBM_plot), np.nanmax(CBM_plot))
-    
-    # FIXED: Custom tick spacing with 0.1 increments, ensuring (0,0) is included
-    def create_nice_ticks(data_min, data_max, step=0.1):
-        """Create ticks with proper 0.1 spacing, ensuring 0.0 is included if in range"""
-        # Always include 0 if it's within the data range
-        if data_min <= 0 <= data_max:
-            # Build ticks outward from 0
-            ticks = [0.0]
-            # Add positive ticks
-            tick = step
-            while tick <= data_max:
-                ticks.append(tick)
-                tick += step
-            # Add negative ticks
-            tick = -step
-            while tick >= data_min:
-                ticks.append(tick)
-                tick -= step
-            ticks = sorted(ticks)
-        else:
-            # If 0 is not in range, use regular spacing
-            start = np.floor(data_min / step) * step
-            end = np.ceil(data_max / step) * step
-            ticks = np.arange(start, end + step*0.5, step)
-        
-        # Filter to keep only ticks within the actual data range (with small tolerance)
-        ticks = [t for t in ticks if data_min - step*0.01 <= t <= data_max + step*0.01]
-        return np.array(ticks)
-    
-    kx_ticks = create_nice_ticks(kx_min_plot, kx_max_plot, 0.1)
-    ky_ticks = create_nice_ticks(ky_min_plot, ky_max_plot, 0.1)
-    
-    # Set custom ticks
-    ax.set_xticks(kx_ticks)
-    ax.set_yticks(ky_ticks)
-    
-    # Format tick labels to show 0.0, 0.1, etc.
-    ax.set_xticklabels([f'{tick:.1f}' for tick in kx_ticks])
-    ax.set_yticklabels([f'{tick:.1f}' for tick in ky_ticks])
     
     # Z-axis ticks with user control
     z_range = z_max_val - z_min_val
@@ -728,21 +728,9 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
         z_max_val = z_max_plot
         z_range = z_max_val - z_min_val
     
-    if z_range > 0:
-        if Z_TICK_STEP is not None:
-            # Use user-specified tick spacing
-            z_ticks = np.arange(z_min_val, z_max_val + Z_TICK_STEP*0.5, Z_TICK_STEP)
-            # Filter to ensure ticks are within range
-            z_ticks = z_ticks[(z_ticks >= z_min_val) & (z_ticks <= z_max_val)]
-            print(f"  Using energy tick spacing: {Z_TICK_STEP} eV")
-        else:
-            # Automatic tick spacing
-            n_z_ticks = 5  # Reduced from 6 for more space
-            z_ticks = np.linspace(z_min_val, z_max_val, n_z_ticks)
-        
-        ax.set_zticks(z_ticks)
-        # Format with user-specified decimal places
-        ax.set_zticklabels([f'{tick:.{Z_TICK_DECIMALS}f}' for tick in z_ticks])
+    if Z_TICK_STEP is not None:
+        print(f"  Using energy tick spacing: {Z_TICK_STEP} eV")
+    set_ticks(ax, (kx_min_plot, kx_max_plot), (ky_min_plot, ky_max_plot), (z_min_val, z_max_val))
     
     # FIXED: Proper axis limits with small margins
     kx_margin = (kx_max_plot - kx_min_plot) * 0.02
@@ -803,10 +791,6 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
     ax.yaxis.pane.set_alpha(0.02)
     ax.zaxis.pane.set_alpha(0.02)
     
-    # Ensure grid aligns with ticks
-    ax.xaxis.set_major_locator(FixedLocator(kx_ticks))
-    ax.yaxis.set_major_locator(FixedLocator(ky_ticks))
-    
     return ax
 
 # Create separate publication-quality figures
@@ -857,6 +841,11 @@ if GUI_MODE:
     print(f"  • Interpolation factor: {INTERPOLATION_FACTOR}x")
     print(f"  • Grid size: {kx_mesh.shape}")
     print("="*70)
+    
+    # Matplotlib uses some of these keys itself: 'q' would close the window
+    for shortcut in [name for name in plt.rcParams if name.startswith('keymap.')]:
+        plt.rcParams[shortcut] = [key for key in plt.rcParams[shortcut]
+                                  if key not in ('q', 'r', 'a', 'v', '+', '=', '-', '_')]
     
     # Create interactive figure
     fig = plt.figure(figsize=figure_size)
@@ -913,20 +902,8 @@ if GUI_MODE:
             # Standard formatting for wide view
             ax.tick_params(axis='z', pad=12)
         
-        # Re-apply z-tick formatting
-        z_limits = ax.get_zlim()
-        if Z_TICK_STEP is not None:
-            # Use custom tick spacing
-            z_ticks = np.arange(z_limits[0], z_limits[1] + Z_TICK_STEP*0.5, Z_TICK_STEP)
-            z_ticks = z_ticks[(z_ticks >= z_limits[0]) & (z_ticks <= z_limits[1])]
-            ax.set_zticks(z_ticks)
-        else:
-            # Get current ticks for reformatting
-            z_ticks = ax.get_zticks()
-        
-        # Format labels
-        if len(z_ticks) > 0:
-            ax.set_zticklabels([f'{tick:.{Z_TICK_DECIMALS}f}' for tick in z_ticks])
+        # Match the ticks to the visible range
+        set_ticks(ax, ax.get_xlim(), ax.get_ylim(), ax.get_zlim())
         
         fig.canvas.draw_idle()
     
@@ -959,6 +936,7 @@ if GUI_MODE:
         dpi = simpledialog.askinteger("Save Options", "Enter DPI (e.g., 300, 600, 1200):", 
                                       initialvalue=600, minvalue=72, maxvalue=2400)
         if dpi is None:
+            root.destroy()
             return
         
         # Ask for filename
@@ -996,16 +974,24 @@ if GUI_MODE:
     # Function to update axis visibility based on zoom
     def update_axis_visibility():
         """Update axis ticks after zoom without trying to resize the box"""
-        # Just update the ticks to match the new limits
-        ax.xaxis._update_ticks()
-        ax.yaxis._update_ticks()
-        ax.zaxis._update_ticks()
-        
-        # Redraw
+        set_ticks(ax, ax.get_xlim(), ax.get_ylim(), ax.get_zlim())
         fig.canvas.draw_idle()
+    
+    def redraw_surfaces():
+        """Draw the plot again, for example in another quality, and keep the current view"""
+        limits = ax.get_xlim(), ax.get_ylim(), ax.get_zlim()
+        elev, azim, roll = ax.elev, ax.azim, ax.roll
+        ax.clear()
+        setup_publication_subplot(ax, elev=elev, azim=azim, show_xlabel=True, view_name="Interactive")
+        ax.view_init(elev=elev, azim=azim, roll=roll)
+        ax.set_xlim(limits[0])
+        ax.set_ylim(limits[1])
+        ax.set_zlim(limits[2])
+        update_tick_format()
     
     # Key press handler
     def on_key(event):
+        global GUI_QUALITY
         # No scope issues - we're modifying a mutable dictionary
         
         if event.key == 'r':  # Reset
@@ -1025,8 +1011,9 @@ if GUI_MODE:
             # Toggle quality
             state['current_quality_idx'] = (state['current_quality_idx'] + 1) % len(quality_modes)
             new_quality = quality_modes[state['current_quality_idx']]
-            print(f"\nSwitched to {new_quality} quality mode")
-            print("(Note: Quality change requires restart to take effect)")
+            print(f"\nSwitching to {new_quality} quality mode")
+            GUI_QUALITY = new_quality
+            redraw_surfaces()
             
         elif event.key == 'a':
             # Auto-fit axis to data (without changing view mode)
@@ -1157,6 +1144,16 @@ if GUI_MODE:
     ax_button = plt.axes([0.81, 0.02, 0.15, 0.04])
     btn_save = Button(ax_button, 'Save High-Res', color='lightblue', hovercolor='skyblue')
     btn_save.on_clicked(lambda x: save_custom())
+    
+    # Leave the button out of saved figures, also when saving with 's' or from the toolbar
+    savefig_with_button = fig.savefig
+    def savefig_without_button(*args, **kwargs):
+        ax_button.set_visible(False)
+        try:
+            return savefig_with_button(*args, **kwargs)
+        finally:
+            ax_button.set_visible(True)
+    fig.savefig = savefig_without_button
     
     # Adjust main plot to make room for button
     plt.subplots_adjust(top=0.95, bottom=0.10, right=0.95, left=0.05)
