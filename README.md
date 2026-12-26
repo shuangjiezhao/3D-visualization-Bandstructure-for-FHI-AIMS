@@ -68,7 +68,7 @@ This will:
 - Read `band*.out` files and the main `aims.out`.
 - Merge both spin channels of a spin-polarized calculation, so that HOMO and LUMO are the highest filled and lowest empty state of either spin.
 - Identify HOMO and LUMO band indices, also where the two bands touch (Dirac point).
-- Warn if a band crosses the Fermi level. There is no gap in that case, and HOMO is the highest band that is filled at any k-point.
+- Warn if a band crosses the Fermi level, as in doped graphene. There is no gap in that case. HOMO and LUMO are then chosen by the number of electrons in `aims.out`, so that both cones are plotted. Without `aims.out`, HOMO is the highest band that is filled at any k-point, which misses the lower cone if graphene is n-doped.
 - Save:
 
 | File | Content |
