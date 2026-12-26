@@ -161,7 +161,11 @@ def test_whole_workflow_ends_in_correct_surfaces_and_figures(tmp_path):
     check = (
         "import runpy, numpy as np, sys\n"
         "v = runpy.run_path(sys.argv[1])\n"
-        "np.savez('drawn.npz', kx=v['kx_mesh'], ky=v['ky_mesh'], homo=v['VBM_mesh'], lumo=v['CBM_mesh'])\n")
+        "surfaces = v['ax_persp'].band_data\n"
+        "corners = []\n"
+        "v['make_surface'].__globals__['Poly3DCollection'] = lambda polygons, **k: corners.extend(polygons)\n"
+        "[v['make_surface'](limits=((0.3, 0.36), (0.2, 0.5), (-0.8, 0.8)), **s) for s in surfaces]\n"
+        "np.savez('drawn.npz', corners=np.concatenate(corners), kx=v['kx_mesh'], ky=v['ky_mesh'], homo=v['VBM_mesh'], lumo=v['CBM_mesh'])\n")
     script = (ROOT / "visualization.py").read_text(encoding="utf-8")
     for name, old, new in (("GUI_MODE", "True", "False"), ("INTERPOLATION_FACTOR", "24", "4")):
         assert f"{name} = {old}" in script
@@ -179,3 +183,8 @@ def test_whole_workflow_ends_in_correct_surfaces_and_figures(tmp_path):
     np.testing.assert_allclose(lumo[computed], exact[computed], atol=5e-5)
     assert abs(np.mean(homo + exact)) < 0.005
     assert (tmp_path / "perspective_view_bands.png").exists()
+    
+    # The surfaces end exactly at the limits instead of running over the axes
+    low, high = drawn["corners"].min(axis=0), drawn["corners"].max(axis=0)
+    np.testing.assert_allclose([low[0], low[2], high[0], high[2]], [0.3, -0.8, 0.36, 0.8], atol=1e-12)
+    assert low[1] >= 0.2 and high[1] <= 0.5
