@@ -114,15 +114,19 @@ def parse_single_band_file(filename):
     
     return kpoints, eigenvalues, occupations
 
-def find_homo_lumo_indices(occupations):
+def find_homo_lumo_indices(occupations, electrons=None):
     """Find HOMO and LUMO band indices based on occupations.
 
     The filled bands are counted at every k-point from the sum of the occupations.
     That also works at a Dirac point, where the two touching bands are both half
     filled. If the count is the same everywhere, the HOMO is the last filled band
-    and the LUMO the next one. If it is not, a band crosses the Fermi level: the
-    HOMO is then the highest band that is filled at any k-point, and the LUMO the
-    lowest band that is empty at every k-point.
+    and the LUMO the next one.
+
+    If a band crosses the Fermi level, as in doped graphene, the count depends on
+    the k-point. Then electrons, the number of electrons in the cell, decides: the
+    HOMO is the band that they fill in the undoped material, so that both cones are
+    found wherever the Fermi level is. Without electrons, the HOMO is the highest
+    band that is filled at any k-point.
 
     Returns -1 for a band that does not exist.
     """
@@ -132,19 +136,33 @@ def find_homo_lumo_indices(occupations):
     # A full state holds 2 electrons, or 1 if spin channels are separate or with SOC
     full = 2.0 if occupations.max() > 1.5 else 1.0
     n_filled = np.rint(occupations.sum(axis=1) / full).astype(int)
+    lowest, highest = n_filled.min(), n_filled.max()
     
-    if n_filled.min() == n_filled.max():
-        homo_idx = n_filled[0] - 1
-        lumo_idx = n_filled[0]
+    # Small k-regions can lie completely inside a doped pocket, which holds one band (two
+    # states if spins are separate). A larger difference means that the band files do not
+    # contain all states, for example no core states, and the electrons cannot be used.
+    pocket = 1 if full == 2.0 else 2
+    n_expected = None if electrons is None else int(electrons / full + 1e-6)
+    if n_expected is not None and not lowest - pocket <= n_expected <= highest + pocket:
+        print(f"Note: {electrons:g} electrons do not fit the {lowest} to {highest} filled bands in "
+              "the band files, so only the occupations are used.")
+        n_expected = None
+    
+    if lowest == highest and n_expected in (None, lowest):
+        homo_idx = lowest - 1
     else:
-        filled_somewhere = np.any(occupations > full / 2, axis=0)
-        homo_idx = np.flatnonzero(filled_somewhere).max(initial=-1)
-        lumo_idx = homo_idx + 1
-        print(f"WARNING: between {n_filled.min()} and {n_filled.max()} bands are filled, "
-              "depending on the k-point.")
+        print(f"WARNING: between {lowest} and {highest} bands are filled, depending on the k-point.")
         print("  A band crosses the Fermi level, so there is no gap between occupied and empty states.")
-        print("  HOMO = highest band filled at any k-point, LUMO = the band above it.")
+        if n_expected is not None:
+            homo_idx = n_expected - 1
+            print(f"  HOMO = band {n_expected}, the last one that {electrons:g} electrons fill, LUMO = the band above it.")
+        else:
+            homo_idx = np.flatnonzero(np.any(occupations > full / 2, axis=0)).max(initial=-1)
+            print("  HOMO = highest band filled at any k-point, LUMO = the band above it.")
+            print("  In n-doped graphene this misses the lower cone. With the main FHI-aims output in this folder,")
+            print("  the electrons can be counted and both cones are found.")
     
+    lumo_idx = homo_idx + 1
     if lumo_idx >= n_bands:
         lumo_idx = -1
     return int(homo_idx), int(lumo_idx)
@@ -248,6 +266,25 @@ def read_fermi_energy(output_file="aims.out", soc=False):
         print(f"Warning: Could not read Fermi energy from output file: {e}")
         return None
 
+def read_electron_count(output_file="aims.out"):
+    """Read the number of electrons in the cell from the FHI-aims output, or return None."""
+    found = find_output_file(output_file)
+    if found is None:
+        return None
+    # The first line is the number that FHI-aims normalizes the density to
+    patterns = (r"Formal number of electrons \(from input files\)\s*:\s*([\d.]+)",
+                r"and a total of\s+([\d.]+)\s+electrons")
+    try:
+        with open(found, 'r', errors='replace') as f:
+            text = f.read()
+    except OSError:
+        return None
+    for pattern in patterns:
+        match = re.search(pattern, text)
+        if match:
+            return float(match.group(1))
+    return None
+
 def save_grid_file(data, filename):
     """Save data to grid file format."""
     with open(filename, 'w') as f:
@@ -276,7 +313,7 @@ def main(output_file="aims.out"):
     ky = kpoints[:, 1]
     
     # Find HOMO and LUMO
-    homo_idx, lumo_idx = find_homo_lumo_indices(occupations)
+    homo_idx, lumo_idx = find_homo_lumo_indices(occupations, read_electron_count(output_file))
     print(f"HOMO band index: {homo_idx}")
     print(f"LUMO band index: {lumo_idx}")
     

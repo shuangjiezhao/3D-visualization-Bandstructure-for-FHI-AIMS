@@ -90,6 +90,41 @@ def test_band_crossing_the_fermi_level_gives_a_warning(tmp_path):
     assert "crosses the Fermi level" in result.stdout
 
 
+@pytest.mark.parametrize("shift", [-0.15, 0.15])
+@pytest.mark.parametrize("full, copies, electrons", [(2, 1, 6), (1, 2, 6)])  # without and with SOC
+def test_both_cones_are_found_in_doped_graphene(tmp_path, shift, full, copies, electrons):
+    write_bands(tmp_path, shift=shift, full=full, copies=copies)
+    if copies == 2:
+        (tmp_path / "band1001.out.no_soc").touch()
+    (tmp_path / "aims.out").write_text(
+        f"  | Formal number of electrons (from input files) :      {electrons:.10f}\n")
+    result, (kx, ky, homo, lumo) = run(tmp_path)
+    assert "crosses the Fermi level" in result.stdout
+    np.testing.assert_allclose(homo, shift - cone(kx, ky), atol=2e-5)
+    np.testing.assert_allclose(lumo, shift + cone(kx, ky), atol=2e-5)
+
+
+def test_region_inside_the_doped_pocket():
+    occupations = np.array([[2.0, 2.0, 2.0, 0.0]] * 3)
+    assert grid.find_homo_lumo_indices(occupations) == (2, 3)
+    assert grid.find_homo_lumo_indices(occupations, electrons=4) == (1, 2)
+
+
+def test_electrons_are_ignored_if_core_states_are_missing():
+    occupations = np.array([[2.0, 2.0, 0.0, 0.0]] * 3)
+    assert grid.find_homo_lumo_indices(occupations, electrons=12) == (1, 2)
+
+
+def test_electron_count_from_the_main_output(tmp_path):
+    out = tmp_path / "aims.out"
+    out.write_text("  The structure contains        2 atoms,  and a total of         64.000 electrons.\n")
+    assert grid.read_electron_count(out) == 64
+    out.write_text(out.read_text() + "  | Formal number of electrons (from input files) :      63.9000000000\n")
+    assert grid.read_electron_count(out) == 63.9
+    out.write_text("nothing\n")
+    assert grid.read_electron_count(out) is None
+
+
 def test_energies_without_fermi_reference_give_a_warning():
     energies = np.array([[-9.0, -5.0, -4.0, 1.0]])
     occupations = np.array([[2.0, 2.0, 0.0, 0.0]])
