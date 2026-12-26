@@ -94,6 +94,11 @@ Features:
 - 3D surface plots of HOMO and LUMO over k-space.
 - Detect band gaps, crossings, and curvature.
 - Ideal for visualizing Dirac cones or flat bands.
+- Without a display (for example on a cluster), the figures are saved to files instead.
+
+The surfaces are interpolated between the computed k-points. The script prints the band gap at the computed k-points and the gap of the drawn surfaces. Report the first one.
+
+Settings such as the energy range (`Z_RANGE`, ±0.8 eV by default) are at the top of the script. Energies outside `Z_RANGE` are not drawn; set it to `None` to see the full bands.
 
 ---
 

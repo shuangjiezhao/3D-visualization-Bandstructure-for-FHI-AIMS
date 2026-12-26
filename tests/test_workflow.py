@@ -152,3 +152,30 @@ def test_dense_range_must_contain_the_center_point(tmp_path):
     with pytest.raises(ValueError, match="does not contain K"):
         lines.generate_band_lines("K", "-0.2,0.2", 10, "-0.05,0.05", 10, "0.0,0.5", 41,
                                   tmp_path / "lines.txt")
+
+
+def test_whole_workflow_ends_in_correct_surfaces_and_figures(tmp_path):
+    """Extract an uneven set of lines, then compare the drawn surfaces with the model."""
+    write_bands(tmp_path, gap=0.1)
+    run(tmp_path)
+    check = (
+        "import runpy, numpy as np, sys\n"
+        "v = runpy.run_path(sys.argv[1])\n"
+        "np.savez('drawn.npz', kx=v['kx_mesh'], ky=v['ky_mesh'], homo=v['VBM_mesh'], lumo=v['CBM_mesh'])\n")
+    script = (ROOT / "visualization.py").read_text(encoding="utf-8")
+    for name, old, new in (("GUI_MODE", "True", "False"), ("INTERPOLATION_FACTOR", "24", "4")):
+        assert f"{name} = {old}" in script
+        script = script.replace(f"{name} = {old}", f"{name} = {new}")
+    (tmp_path / "plot.py").write_text(script.replace("dpi=600", "dpi=50"), encoding="utf-8")
+    subprocess.run([sys.executable, "-c", check, "plot.py"], cwd=tmp_path, check=True, capture_output=True)
+    
+    drawn = np.load(tmp_path / "drawn.npz")
+    kx, ky, homo, lumo = (drawn[n] for n in ("kx", "ky", "homo", "lumo"))
+    exact = cone(kx, ky, 0.1)
+    computed = (np.isclose(kx[..., None], XS, atol=1e-6).any(-1)
+                & np.isclose(ky[..., None], YS, atol=1e-6).any(-1))
+    assert computed.sum() == len(XS) * len(YS)
+    np.testing.assert_allclose(homo[computed], -exact[computed], atol=5e-5)
+    np.testing.assert_allclose(lumo[computed], exact[computed], atol=5e-5)
+    assert abs(np.mean(homo + exact)) < 0.005
+    assert (tmp_path / "perspective_view_bands.png").exists()
