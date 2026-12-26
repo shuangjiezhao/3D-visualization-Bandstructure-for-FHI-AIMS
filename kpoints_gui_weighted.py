@@ -2,7 +2,19 @@ import numpy as np
 import tkinter as tk
 from tkinter import filedialog, messagebox
 
-def remove_duplicate_lines(x_positions, tolerance=1e-8):
+# High-symmetry points in units of the reciprocal lattice vectors.
+# K = (1/3, 1/3) holds for hexagonal cells with 120 degrees between a1 and a2.
+# With 60 degrees between a1 and a2, K is at (1/3, 2/3) instead.
+CENTERS = {
+    "G": (0.0, 0.0, 0.0),
+    "K": (1/3, 1/3, 0.0),
+    "M": (0.5, 0.0, 0.0),
+}
+
+# FHI-aims prints k-points with about 7 decimals, so closer lines are the same line
+SAME_LINE = 1e-6
+
+def remove_duplicate_lines(x_positions, tolerance=SAME_LINE):
     """Remove duplicate x positions within tolerance."""
     unique_positions = []
     for x in x_positions:
@@ -15,41 +27,77 @@ def remove_duplicate_lines(x_positions, tolerance=1e-8):
             unique_positions.append(x)
     return np.sort(unique_positions)
 
+def line_positions(center_point, sparse_x_range, sparse_density, cone_x_range, cone_density):
+    """Return the x positions of the sparse and the dense lines."""
+    cx = CENTERS[center_point][0]
+    sparse_x_min, sparse_x_max = map(float, sparse_x_range.split(","))
+    cone_x_min, cone_x_max = map(float, cone_x_range.split(","))
+    
+    if not min(cone_x_min, cone_x_max) - SAME_LINE <= cx <= max(cone_x_min, cone_x_max) + SAME_LINE:
+        raise ValueError(f"The cone X range {cone_x_min} to {cone_x_max} does not contain "
+                         f"{center_point} (x = {cx:.4f}).")
+    
+    sparse_x = np.linspace(sparse_x_min, sparse_x_max, sparse_density)
+    cone_x = np.linspace(cone_x_min, cone_x_max, cone_density)
+    
+    # Move the closest dense line onto the center point, and avoid a second line next to it
+    cone_x[np.argmin(np.abs(cone_x - cx))] = cx
+    sparse_x[np.abs(sparse_x - cx) < SAME_LINE] = cx
+    return sparse_x, cone_x
+
+def fit_line_to_center(center_point, y_range, points_per_line):
+    """Adjust the sampling along y so that the center point itself is calculated.
+
+    The band edges sit exactly at the center point. If the points of the line step
+    over it, a Dirac cone seems to have a gap.
+
+    Returns y_start, y_end, points_per_line and a note on what was changed ("" if nothing).
+    """
+    cy = CENTERS[center_point][1]
+    y_start, y_end = map(float, y_range.split(","))
+    if points_per_line < 2 or y_start == y_end:
+        raise ValueError("Each line needs at least 2 points and a Y range that is not zero.")
+    
+    if not min(y_start, y_end) - SAME_LINE <= cy <= max(y_start, y_end) + SAME_LINE:
+        return y_start, y_end, points_per_line, (
+            f"WARNING: the Y range does not contain {center_point} (y = {cy:.4f})")
+    
+    def offset(n_points):
+        y = np.linspace(y_start, y_end, n_points)
+        return cy - y[np.argmin(np.abs(y - cy))]
+    
+    # A few more points are often enough
+    for n_points in range(points_per_line, points_per_line + max(5, points_per_line // 10) + 1):
+        if abs(offset(n_points)) < 1e-9:
+            note = ""
+            if n_points != points_per_line:
+                note = f"Points per line changed from {points_per_line} to {n_points} to include {center_point}"
+            return y_start, y_end, n_points, note
+    
+    # Otherwise move the whole range by less than half a step
+    shift = offset(points_per_line)
+    return y_start + shift, y_end + shift, points_per_line, (
+        f"Y range moved by {shift:+.6f} to include {center_point}")
+
 def generate_band_lines(center_point, sparse_x_range, sparse_density, 
                        cone_x_range, cone_density, y_range, 
                        points_per_line, output_file):
     """Generate FHI-aims output band lines with sparse and dense regions."""
     
-    # Define high-symmetry points
-    centers = {
-        "G": (0.0, 0.0, 0.0),
-        "K": (1/3, 1/3, 0.0),
-        "M": (0.5, 0.0, 0.0),
-    }
-    
     center_point = center_point.upper()
-    if center_point not in centers:
+    if center_point not in CENTERS:
         raise ValueError(f"Unknown center point: {center_point}. Choose from G, K, or M.")
     
-    cx, cy, cz = centers[center_point]
+    cx, cy, cz = CENTERS[center_point]
     
     # Parse ranges
     sparse_x_min, sparse_x_max = map(float, sparse_x_range.split(","))
     cone_x_min, cone_x_max = map(float, cone_x_range.split(","))
-    y_start, y_end = map(float, y_range.split(","))
     
-    # Generate sparse grid positions
-    sparse_x_positions = np.linspace(sparse_x_min, sparse_x_max, sparse_density)
-    
-    # Generate dense grid positions around Dirac cone
-    cone_x_positions = np.linspace(cone_x_min, cone_x_max, cone_density)
-    
-    # Ensure the cone grid includes the center point
-    distances = np.abs(cone_x_positions - cx)
-    closest_idx = np.argmin(distances)
-    if distances[closest_idx] > 1e-6:
-        # Replace the closest position with the exact center
-        cone_x_positions[closest_idx] = cx
+    # Both the lines and the points along them include the center point
+    sparse_x_positions, cone_x_positions = line_positions(
+        center_point, sparse_x_range, sparse_density, cone_x_range, cone_density)
+    y_start, y_end, points_per_line, note = fit_line_to_center(center_point, y_range, points_per_line)
     
     # Combine all positions
     all_x_positions = np.concatenate([sparse_x_positions, cone_x_positions])
@@ -88,7 +136,12 @@ def generate_band_lines(center_point, sparse_x_range, sparse_density,
         f.write(f"# Total unique lines: {len(unique_x_positions)}\n")
         if center_line_idx is not None:
             f.write(f"# Center line at index {center_line_idx+1} (marked with *)\n")
-        f.write(f"# Each line goes from y={y_start} to y={y_end} with {points_per_line} points\n\n")
+        f.write(f"# Each line goes from y={y_start} to y={y_end} with {points_per_line} points\n")
+        if note:
+            f.write(f"# {note}\n")
+        if center_point == "K":
+            f.write("# K = (1/3, 1/3) requires 120 degrees between the lattice vectors a1 and a2\n")
+        f.write("\n")
         
         for line in lines:
             f.write(line + "\n")
@@ -101,22 +154,16 @@ def visualize_lines(center_point, sparse_x_range, sparse_density,
     try:
         import matplotlib.pyplot as plt
         
-        centers = {
-            "G": (0.0, 0.0),
-            "K": (1/3, 1/3),
-            "M": (0.5, 0.0),
-        }
-        
-        cx, cy = centers[center_point.upper()][:2]
+        center_point = center_point.upper()
+        cx, cy = CENTERS[center_point][:2]
         
         # Parse ranges
         sparse_x_min, sparse_x_max = map(float, sparse_x_range.split(","))
         cone_x_min, cone_x_max = map(float, cone_x_range.split(","))
         y_start, y_end = map(float, y_range.split(","))
         
-        # Generate positions
-        sparse_x = np.linspace(sparse_x_min, sparse_x_max, sparse_density)
-        cone_x = np.linspace(cone_x_min, cone_x_max, cone_density)
+        sparse_x, cone_x = line_positions(center_point, sparse_x_range, sparse_density,
+                                          cone_x_range, cone_density)
         
         fig, ax = plt.subplots(figsize=(10, 6))
         
@@ -231,6 +278,11 @@ Example for K point:
             stats += f"- Dense grid: {cone_density} lines requested\n"
             stats += f"- Total unique lines: {len(lines)}\n"
             stats += f"- Duplicates removed: {sparse_density + cone_density - len(lines)}\n"
+            note = fit_line_to_center(center_point.upper(), y_range, points_per_line)[3]
+            if note:
+                stats += f"\n{note}\n"
+            if center_point.upper() == "K":
+                stats += "\nK = (1/3, 1/3) requires 120 degrees between a1 and a2.\n"
             stats += f"\nSaved to: {output_file}"
             
             messagebox.showinfo("Success", stats)
@@ -253,6 +305,7 @@ Example for K point:
    
 2. DENSE GRID: Detailed coverage around the Dirac cone
    - ALWAYS includes the exact center point
+   - The points along the lines are adjusted to include it too
    
 The tool automatically:
 - Removes duplicate lines

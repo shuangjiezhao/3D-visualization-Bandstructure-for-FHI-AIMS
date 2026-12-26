@@ -36,7 +36,8 @@ python3 kpoints_gui_weighted.py
 
 - Define the symmetry center point (G, K, or M).
 - Set `sparse` and `dense` x-ranges for a two-tier k-point scan.
-- Automatically ensures that the high-symmetry point is included.
+- Automatically ensures that the high-symmetry point is included, both in the lines and in the points along them. If needed, a few points per line are added or the Y range is moved by less than half a step. The tool tells you when it does this.
+- `K` is (1/3, 1/3), which holds for hexagonal cells with 120° between `a1` and `a2`. With 60°, K is at (1/3, 2/3) instead.
 - Removes duplicate lines and highlights the center line.
 - Visual preview available.
 - Saves formatted `output band ...` lines for inclusion in FHI-aims control files.
@@ -65,12 +66,14 @@ This will:
 
 - Auto-detect SOC vs non-SOC calculations.
 - Read `band*.out` files and the main `aims.out`.
-- Identify HOMO and LUMO band indices.
+- Merge both spin channels of a spin-polarized calculation, so that HOMO and LUMO are the highest filled and lowest empty state of either spin.
+- Identify HOMO and LUMO band indices, also where the two bands touch (Dirac point).
+- Warn if a band crosses the Fermi level. There is no gap in that case, and HOMO is the highest band that is filled at any k-point.
 - Save:
 
 | File | Content |
 |------|---------|
-| `KX.grd`, `KY.grd` | k-point coordinates |
+| `KX.grd`, `KY.grd` | k-point coordinates, in units of the reciprocal lattice vectors (as in `control.in`), not Å⁻¹ |
 | `BAND_HOMO.grd` | HOMO energies |
 | `BAND_LUMO.grd` | LUMO energies |
 
@@ -99,10 +102,12 @@ Features:
 Install dependencies with:
 
 ```bash
-pip install numpy matplotlib pyvista
+pip install numpy scipy matplotlib
 ```
 
 Also requires `tkinter` (for the GUI).
+
+Run the tests with `python3 -m pytest tests` (needs `pytest`).
 
 ---
 

@@ -15,34 +15,78 @@ def detect_soc(directory="."):
     no_soc_files = glob.glob(f"{directory}/band*.out.no_soc")
     return len(no_soc_files) > 0
 
+def list_band_files(directory=".", spin=1):
+    """Band files of one spin channel as {segment number: filename}.
+
+    FHI-aims names them band<spin><segment>.out, with the segment padded to
+    three digits, so band1002.out is spin 1, segment 2. Sorting by segment number
+    keeps the k-point order right beyond 999 segments, where names get longer.
+    """
+    files = {}
+    for path in Path(directory).glob(f"band{spin}*.out"):
+        match = re.fullmatch(rf"band{spin}(\d{{3,}})\.out", path.name)
+        if match:
+            files[int(match.group(1))] = str(path)
+    return dict(sorted(files.items()))
+
 def parse_band_files(directory=".", soc=False):
-    """Parse all band files and extract k-points and eigenvalues."""
-    # Get all band files
-    if soc:
-        # For SOC, use the main band files (not .no_soc)
-        band_files = sorted(glob.glob(f"{directory}/band*.out"))
-        # Remove .no_soc files from the list
-        band_files = [f for f in band_files if not f.endswith('.no_soc')]
-    else:
-        band_files = sorted(glob.glob(f"{directory}/band*.out"))
+    """Parse all band files and extract k-points and eigenvalues.
+
+    In a spin-polarized calculation without SOC, both spin channels are read and
+    the states of each k-point are merged in order of energy, so every k-point
+    appears once.
+    """
+    spin_up = list_band_files(directory, 1)
+    spin_down = list_band_files(directory, 2)
     
-    if not band_files:
+    if not spin_up:
         raise ValueError("No band files found in directory")
     
-    print(f"Found {len(band_files)} band files")
+    print(f"Found {len(spin_up) + len(spin_down)} band files")
     print(f"SOC calculation: {soc}")
+    
+    if soc and spin_down:
+        # With SOC, band1*.out already holds all states
+        print("Ignoring band2*.out: with SOC, band1*.out contains all states")
+        spin_down = {}
+    if spin_down:
+        print("Spin-polarized calculation: merging both spin channels")
+        if spin_up.keys() != spin_down.keys():
+            missing = sorted(spin_up.keys() ^ spin_down.keys())
+            raise ValueError(f"Band segments {missing} exist for one spin channel only")
     
     all_kpoints = []
     all_eigenvalues = []
     all_occupations = []
     
-    for band_file in band_files:
+    for segment, band_file in spin_up.items():
         kpoints, eigenvalues, occupations = parse_single_band_file(band_file)
+        if spin_down:
+            kpoints2, eigenvalues2, occupations2 = parse_single_band_file(spin_down[segment])
+            if kpoints != kpoints2:
+                raise ValueError(f"{band_file} and {spin_down[segment]} have different k-points")
+            eigenvalues = [a + b for a, b in zip(eigenvalues, eigenvalues2)]
+            occupations = [a + b for a, b in zip(occupations, occupations2)]
         all_kpoints.extend(kpoints)
         all_eigenvalues.extend(eigenvalues)
         all_occupations.extend(occupations)
     
-    return np.array(all_kpoints), np.array(all_eigenvalues), np.array(all_occupations)
+    if not all_kpoints:
+        raise ValueError("The band files contain no k-points")
+    if len({len(e) for e in all_eigenvalues}) > 1:
+        raise ValueError("The band files have different numbers of bands. "
+                         "Are files from another calculation in this directory?")
+    
+    kpoints = np.array(all_kpoints)
+    eigenvalues = np.array(all_eigenvalues)
+    occupations = np.array(all_occupations)
+    
+    if spin_down:
+        order = np.argsort(eigenvalues, axis=1, kind="stable")
+        eigenvalues = np.take_along_axis(eigenvalues, order, axis=1)
+        occupations = np.take_along_axis(occupations, order, axis=1)
+    
+    return kpoints, eigenvalues, occupations
 
 def parse_single_band_file(filename):
     """Parse a single band file and return k-points, eigenvalues, and occupations."""
@@ -51,56 +95,81 @@ def parse_single_band_file(filename):
     occupations = []
     
     with open(filename, 'r') as f:
-        lines = f.readlines()
-    
-    for line in lines:
-        parts = line.strip().split()
-        if len(parts) < 4:
-            continue
+        for number, line in enumerate(f, start=1):
+            parts = line.split()
+            if len(parts) < 4:
+                continue
             
-        # First 4 columns: index, kx, ky, kz
-        kx, ky, kz = float(parts[1]), float(parts[2]), float(parts[3])
-        kpoints.append([kx, ky, kz])
-        
-        # Remaining columns: pairs of (occupation, eigenvalue)
-        band_data = parts[4:]
-        occs = []
-        eigs = []
-        
-        for i in range(0, len(band_data), 2):
-            if i+1 < len(band_data):
-                occs.append(float(band_data[i]))
-                eigs.append(float(band_data[i+1]))
-        
-        occupations.append(occs)
-        eigenvalues.append(eigs)
+            try:
+                values = [float(p) for p in parts]
+            except ValueError as e:
+                raise ValueError(f"{filename}, line {number}: {e}") from None
+            
+            # Columns: index, kx, ky, kz, then pairs of (occupation, eigenvalue)
+            if len(values) % 2:
+                raise ValueError(f"{filename}, line {number}: incomplete line")
+            kpoints.append(values[1:4])
+            occupations.append(values[4::2])
+            eigenvalues.append(values[5::2])
     
     return kpoints, eigenvalues, occupations
 
 def find_homo_lumo_indices(occupations):
-    """Find HOMO and LUMO band indices based on occupations."""
+    """Find HOMO and LUMO band indices based on occupations.
+
+    The filled bands are counted at every k-point from the sum of the occupations.
+    That also works at a Dirac point, where the two touching bands are both half
+    filled. If the count is the same everywhere, the HOMO is the last filled band
+    and the LUMO the next one. If it is not, a band crosses the Fermi level: the
+    HOMO is then the highest band that is filled at any k-point, and the LUMO the
+    lowest band that is empty at every k-point.
+
+    Returns -1 for a band that does not exist.
+    """
     occupations = np.array(occupations)
-    n_kpoints, n_bands = occupations.shape
+    n_bands = occupations.shape[1]
     
-    # Find HOMO: highest occupied band (last band with occupation > 0.5)
-    homo_idx = -1
-    for i in range(n_bands-1, -1, -1):
-        if np.any(occupations[:, i] > 0.5):
-            homo_idx = i
-            break
+    # A full state holds 2 electrons, or 1 if spin channels are separate or with SOC
+    full = 2.0 if occupations.max() > 1.5 else 1.0
+    n_filled = np.rint(occupations.sum(axis=1) / full).astype(int)
     
-    # Find LUMO: lowest unoccupied band (first band with occupation < 0.5)
-    lumo_idx = -1
-    for i in range(n_bands):
-        if np.all(occupations[:, i] < 0.5):
-            lumo_idx = i
-            break
+    if n_filled.min() == n_filled.max():
+        homo_idx = n_filled[0] - 1
+        lumo_idx = n_filled[0]
+    else:
+        filled_somewhere = np.any(occupations > full / 2, axis=0)
+        homo_idx = np.flatnonzero(filled_somewhere).max(initial=-1)
+        lumo_idx = homo_idx + 1
+        print(f"WARNING: between {n_filled.min()} and {n_filled.max()} bands are filled, "
+              "depending on the k-point.")
+        print("  A band crosses the Fermi level, so there is no gap between occupied and empty states.")
+        print("  HOMO = highest band filled at any k-point, LUMO = the band above it.")
     
-    return homo_idx, lumo_idx
+    if lumo_idx >= n_bands:
+        lumo_idx = -1
+    return int(homo_idx), int(lumo_idx)
+
+def check_fermi_reference(eigenvalues, occupations, tolerance=0.05):
+    """True if filled states lie below zero and empty states above it."""
+    full = 2.0 if occupations.max() > 1.5 else 1.0
+    filled = occupations > 0.9 * full
+    empty = occupations < 0.1 * full
+    return not (np.any(eigenvalues[filled] > tolerance) or np.any(eigenvalues[empty] < -tolerance))
+
+def find_output_file(preferred="aims.out"):
+    """Return the main FHI-aims output file, or None if there is none."""
+    if Path(preferred).exists():
+        return preferred
+    for f in sorted(glob.glob("*.out")):
+        if "band" not in f:
+            return f
+    return None
 
 def read_vbm_cbm_from_output(output_file="aims.out", soc=False):
     """Read VBM and CBM values from FHI-aims output file."""
     vbm, cbm = None, None
+    # Example: "Highest occupied state (VBM) at     -8.19345940 eV (relative to internal zero)"
+    value_pattern = re.compile(r"\bat\s+(\S+)\s+eV")
     
     try:
         with open(output_file, 'r') as f:
@@ -115,36 +184,29 @@ def read_vbm_cbm_from_output(output_file="aims.out", soc=False):
             
             if soc and in_soc_section:
                 if "Highest occupied state (VBM)" in line:
-                    vbm = float(line.split()[-2])
+                    vbm = float(value_pattern.search(line).group(1))
                 if "Lowest unoccupied state (CBM)" in line:
-                    cbm = float(line.split()[-2])
+                    cbm = float(value_pattern.search(line).group(1))
             elif not soc and not in_soc_section:
                 if "Highest occupied state (VBM)" in line:
-                    vbm = float(line.split()[-2])
+                    vbm = float(value_pattern.search(line).group(1))
                 if "Lowest unoccupied state (CBM)" in line:
-                    cbm = float(line.split()[-2])
+                    cbm = float(value_pattern.search(line).group(1))
         
         return vbm, cbm
-    except:
+    except (OSError, AttributeError, ValueError):
         print("Warning: Could not read VBM/CBM from output file")
         return None, None
 
 def read_fermi_energy(output_file="aims.out", soc=False):
     """Read Fermi energy from FHI-aims output file."""
-    import re
-    import glob
-    
-    # Try to find output file if aims.out doesn't exist
-    if not Path(output_file).exists():
-        output_files = glob.glob("*.out")
-        for f in output_files:
-            if "band" not in f and "no_soc" not in f:
-                output_file = f
-                print(f"Using output file: {output_file}")
-                break
-        else:
-            print("Warning: No output file found")
-            return None
+    found = find_output_file(output_file)
+    if found is None:
+        print("Warning: No output file found")
+        return None
+    if found != output_file:
+        output_file = found
+        print(f"Using output file: {output_file}")
     
     fermi_energy = None
     value_pattern = re.compile(r"[-]?(\d+)?\.\d+([E,e][-,+]?\d+)?")
@@ -159,7 +221,7 @@ def read_fermi_energy(output_file="aims.out", soc=False):
             if "STARTING SECOND VARIATIONAL SOC CALCULATION" in line:
                 in_soc_section = True
             
-            # Handle different output formats
+            # The value is printed in every SCF cycle; the last one is converged
             if soc and in_soc_section:
                 if "Chemical potential (Fermi level)" in line:
                     match = value_pattern.search(line)
@@ -170,18 +232,16 @@ def read_fermi_energy(output_file="aims.out", soc=False):
                     match = value_pattern.search(line)
                     if match:
                         fermi_energy = float(match.group())
-                        break
                 # Handle MD_light format
                 elif "| Chemical Potential                          :" in line:
                     match = value_pattern.search(line)
                     if match:
                         fermi_energy = float(match.group())
-                        break
         
         if fermi_energy is not None:
             print(f"Found Fermi energy: {fermi_energy} eV")
         else:
-            print("Warning: Fermi energy not found in output (using absolute eigenvalues)")
+            print("Warning: Fermi energy not found in output")
             
         return fermi_energy
     except Exception as e:
@@ -202,14 +262,18 @@ def main(output_file="aims.out"):
     kpoints, eigenvalues, occupations = parse_band_files(".", soc)
     print(f"Total k-points: {len(kpoints)}")
     
-    # Extract kx, ky
+    # Lines that overlap give the same k-point twice; keep the first
+    _, first = np.unique(np.round(kpoints, 7), axis=0, return_index=True)
+    if len(first) < len(kpoints):
+        print(f"Removed {len(kpoints) - len(first)} duplicate k-points")
+        first.sort()
+        kpoints, eigenvalues, occupations = kpoints[first], eigenvalues[first], occupations[first]
+    if np.ptp(kpoints[:, 2]) > 1e-6:
+        print("WARNING: kz is not constant, but only kx and ky are saved")
+    
+    # Extract kx, ky (fractional, in units of the reciprocal lattice vectors)
     kx = kpoints[:, 0]
     ky = kpoints[:, 1]
-    
-    # Save k-point grids
-    save_grid_file(kx, "KX.grd")
-    save_grid_file(ky, "KY.grd")
-    print("Saved KX.grd and KY.grd")
     
     # Find HOMO and LUMO
     homo_idx, lumo_idx = find_homo_lumo_indices(occupations)
@@ -227,6 +291,14 @@ def main(output_file="aims.out"):
         if fermi_energy is not None:
             print(f"Fermi energy from output: {fermi_energy} eV")
             print("Note: Band files already reference eigenvalues to Fermi level")
+        if not check_fermi_reference(eigenvalues, occupations):
+            print("WARNING: filled states above 0 eV or empty states below 0 eV found.")
+            print("  The band energies do not seem to be relative to the Fermi level.")
+        
+        # Save k-point grids together with the bands, so that they always match
+        save_grid_file(kx, "KX.grd")
+        save_grid_file(ky, "KY.grd")
+        print("Saved KX.grd and KY.grd")
         
         # Save band grids (already Fermi-referenced)
         save_grid_file(homo_energies, "BAND_HOMO.grd")
@@ -236,24 +308,19 @@ def main(output_file="aims.out"):
         # Print some statistics
         print(f"\nHOMO energy range: [{np.min(homo_energies):.4f}, {np.max(homo_energies):.4f}] eV")
         print(f"LUMO energy range: [{np.min(lumo_energies):.4f}, {np.max(lumo_energies):.4f}] eV")
-        print(f"Band gap range: [{np.min(lumo_energies - homo_energies):.4f}, {np.max(lumo_energies - homo_energies):.4f}] eV")
+        print(f"Band gap (lowest LUMO - highest HOMO): {np.min(lumo_energies) - np.max(homo_energies):.4f} eV")
+        print(f"Direct gap range: [{np.min(lumo_energies - homo_energies):.4f}, {np.max(lumo_energies - homo_energies):.4f}] eV")
     else:
-        print("Error: Could not determine HOMO/LUMO bands")
+        sys.exit("Error: Could not determine HOMO/LUMO bands. No .grd files were written.")
 
 if __name__ == "__main__":
-    import sys
-    
-    # Check if output file is provided as argument
+    # The output file can be given as argument
     if len(sys.argv) > 1:
         output_file = sys.argv[1]
     else:
-        # Try to auto-detect
-        output_files = glob.glob("*.out")
-        output_file = "aims.out"  # default
-        for f in output_files:
-            if "band" not in f and "no_soc" not in f:
-                output_file = f
-                print(f"Auto-detected output file: {output_file}")
-                break
+        output_file = find_output_file() or "aims.out"
     
-    main(output_file)
+    try:
+        main(output_file)
+    except ValueError as e:
+        sys.exit(f"Error: {e}")
