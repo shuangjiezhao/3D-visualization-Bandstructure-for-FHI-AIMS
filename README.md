@@ -98,6 +98,12 @@ Features:
 
 The surfaces are interpolated between the computed k-points. The script prints the band gap at the computed k-points and the gap of the drawn surfaces. Report the first one.
 
+### Units of the k-axes
+
+By default the axes show true k-vectors in Å⁻¹ (including the factor 2π), with equal scales along kx and ky, so cones have their true shape. The lattice is read from `geometry.in` in the same folder, so run the script in the folder of the calculation or copy that file next to the `.grd` files. Without it, the script says so and uses fractional axes.
+
+Set `K_UNITS = 'fractional'` at the top of the script for axes in multiples of b1 and b2. For a hexagonal cell this draws the 60° between b1 and b2 as 90°, which stretches a round cone by up to 1.7 times in one direction. `KX_RANGE` and `KY_RANGE` are always fractional.
+
 Settings such as the energy range (`Z_RANGE`, ±0.8 eV by default) are at the top of the script. Energies outside `Z_RANGE` are not drawn; set it to `None` to see the full bands.
 
 ---
