@@ -21,6 +21,7 @@ else:
 
 from matplotlib import pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D
+from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 from matplotlib.ticker import MaxNLocator, FixedLocator
 from scipy.ndimage import gaussian_filter, median_filter, binary_dilation
 from scipy.interpolate import RegularGridInterpolator, griddata
@@ -555,10 +556,81 @@ def set_ticks(ax, kx_limits, ky_limits, z_limits):
     ax.set_yticks(ky_ticks, format_ticks(ky_ticks, 1))
     ax.set_zticks(z_ticks, format_ticks(z_ticks, Z_TICK_DECIMALS))
 
-def color_range(drawn, full):
-    """Spread the colors over the energies that are drawn, not over those cut off by Z_RANGE"""
-    band = full if np.all(np.isnan(drawn)) else drawn
-    return mpl.colors.Normalize(np.nanmin(band), np.nanmax(band))
+def color_range(band):
+    """Spread the colors over the energies inside Z_RANGE, not over those that are cut off"""
+    low, high = np.nanmin(band), np.nanmax(band)
+    if Z_RANGE is not None and low < Z_RANGE[1] and high > Z_RANGE[0]:
+        low, high = max(low, Z_RANGE[0]), min(high, Z_RANGE[1])
+    return mpl.colors.Normalize(low, high)
+
+def cut_polygon(corners, limits):
+    """Cut a polygon at the (low, high) limits along each axis. Returns fewer than 3 corners if nothing is left"""
+    for axis, axis_limits in enumerate(limits):
+        for sign, limit in zip((1, -1), axis_limits):
+            kept = []
+            for start, end in zip(corners, corners[1:] + corners[:1]):
+                d_start, d_end = sign * (start[axis] - limit), sign * (end[axis] - limit)
+                if d_start >= 0:
+                    kept.append(start)
+                if d_start * d_end < 0:
+                    # This edge crosses the limit: add the crossing point
+                    crossing = start + (end - start) * d_start / (d_start - d_end)
+                    crossing[axis] = limit
+                    kept.append(crossing)
+            corners = kept
+            if len(corners) < 3:
+                return []
+    return corners
+
+def make_surface(kx, ky, band, limits, cmap, norm, alpha, **style):
+    """Surface of a band that ends exactly at the limits ((kx, kx), (ky, ky), (energy, energy)).
+
+    Matplotlib does not cut 3D surfaces at the axes: they are drawn over the axes and labels.
+    Leaving out the points beyond the limits gives a jagged edge. Here the mesh cells at the
+    limits are cut instead. Returns None if nothing is inside the limits.
+    """
+    points = np.stack((kx, ky, band), axis=-1)
+    cells = np.stack((points[:-1, :-1], points[:-1, 1:], points[1:, 1:], points[1:, :-1]), axis=2)
+    cells = cells.reshape(-1, 4, 3)
+    cells = cells[np.isfinite(cells).all(axis=(1, 2))]
+    
+    low, high = np.array(limits, dtype=float).T
+    touching = ((cells.max(axis=1) >= low) & (cells.min(axis=1) <= high)).all(axis=1)
+    cells = cells[touching]
+    inside = ((cells >= low) & (cells <= high)).all(axis=(1, 2))
+    
+    polygons = list(cells[inside])
+    for cell in cells[~inside]:
+        corners = cut_polygon(list(cell), limits)
+        if len(corners) >= 3:
+            polygons.append(np.array(corners))
+    if not polygons:
+        return None
+    
+    colors = cmap(norm(np.array([polygon[:, 2].mean() for polygon in polygons])))
+    colors[:, 3] = alpha
+    
+    return Poly3DCollection(polygons, facecolors=colors, **style)
+
+def draw_surfaces(ax, limits):
+    """Draw both bands inside the axis limits, in place of the surfaces drawn before"""
+    for surface in ax.band_surfaces:
+        surface.remove()
+    if Z_RANGE is not None:
+        limits = (*limits[:2], (max(limits[2][0], Z_RANGE[0]), min(limits[2][1], Z_RANGE[1])))
+    surfaces = [make_surface(limits=limits, **band) for band in ax.band_data]
+    ax.band_surfaces = [surface for surface in surfaces if surface is not None]
+    for surface in ax.band_surfaces:
+        ax.add_collection3d(surface)
+    ax.drawn_limits = get_limits(ax)
+    
+    # Labels of points in k-space are not cut off by matplotlib either
+    for artist, position in ax.k_labels:
+        artist.set_visible(all(low <= value <= high for value, (low, high) in zip(position, get_limits(ax))))
+
+def get_limits(ax):
+    """Current limits of the three axes"""
+    return ax.get_xlim(), ax.get_ylim(), ax.get_zlim()
 
 def select_drawn_lines(lines, limits, stride, keep):
     """Indices of the grid lines to draw: every stride-th line in range, the last one, and those in keep"""
@@ -582,7 +654,6 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
                 'cstride': max(2, kx_mesh.shape[1] // 50),
                 'linewidth': 0,
                 'antialiased': False,  # Faster without antialiasing
-                'shade': False,  # Faster without shading
                 'rasterized': True,
             }
         elif GUI_QUALITY == 'medium':
@@ -592,7 +663,6 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
                 'cstride': max(1, kx_mesh.shape[1] // 100),
                 'linewidth': 0,
                 'antialiased': True,
-                'shade': True,
                 'rasterized': True,
             }
         else:  # high
@@ -602,7 +672,6 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
                 'cstride': max(1, kx_mesh.shape[1] // 150),
                 'linewidth': 0,
                 'antialiased': True,
-                'shade': True,
                 'rasterized': False,
             }
     else:
@@ -613,7 +682,6 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
             'cstride': max(1, min(kx_mesh.shape[1] // 200, 4)),
             'linewidth': 0,
             'antialiased': True,
-            'shade': True,
             'rasterized': False,
         }
     
@@ -644,7 +712,7 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
         kx_plot, ky_plot = kx_mesh, ky_mesh
         VBM_plot = np.where(in_range, VBM_mesh, np.nan)
         CBM_plot = np.where(in_range, CBM_mesh, np.nan)
-    plot_params['rstride'] = plot_params['cstride'] = 1
+    del plot_params['rstride'], plot_params['cstride']
     
     # Check for NaN values
     vbm_has_nan = np.any(np.isnan(VBM_plot))
@@ -653,28 +721,17 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
     if vbm_has_nan or cbm_has_nan:
         print(f"  Note: Masking invalid regions (VBM: {np.sum(np.isnan(VBM_plot))} NaN, CBM: {np.sum(np.isnan(CBM_plot))} NaN)")
     
-    # Leave out what lies outside the energy range, which would be drawn outside the box
-    VBM_drawn, CBM_drawn = VBM_plot, CBM_plot
     if Z_RANGE is not None:
-        VBM_drawn = np.where((VBM_plot >= Z_RANGE[0]) & (VBM_plot <= Z_RANGE[1]), VBM_plot, np.nan)
-        CBM_drawn = np.where((CBM_plot >= Z_RANGE[0]) & (CBM_plot <= Z_RANGE[1]), CBM_plot, np.nan)
-        for name, band in (('VBM', VBM_drawn), ('CBM', CBM_drawn)):
-            if np.all(np.isnan(band)):
+        for name, band in (('VBM', VBM_plot), ('CBM', CBM_plot)):
+            if np.nanmin(band) > Z_RANGE[1] or np.nanmax(band) < Z_RANGE[0]:
                 print(f"  WARNING: the {name} surface lies completely outside Z_RANGE = {Z_RANGE} and is not drawn.")
                 print("           Check Z_RANGE, and that the energies are relative to the Fermi level.")
     
-    # Plot surfaces with standard matplotlib rendering
-    surf_vbm = ax.plot_surface(kx_plot, ky_plot, VBM_drawn, 
-                              cmap=cmap_vbm,
-                              norm=color_range(VBM_drawn, VBM_plot),
-                              clip_on=True,  # Clip to axis boundaries
-                              **plot_params)
-    
-    surf_cbm = ax.plot_surface(kx_plot, ky_plot, CBM_drawn, 
-                              cmap=cmap_cbm,
-                              norm=color_range(CBM_drawn, CBM_plot),
-                              clip_on=True,  # Clip to axis boundaries
-                              **plot_params)
+    # The surfaces themselves are drawn at the end, when the axis limits are known
+    ax.band_data = [dict(kx=kx_plot, ky=ky_plot, band=band, cmap=cmap, norm=color_range(band), **plot_params)
+                    for band, cmap in ((VBM_plot, cmap_vbm), (CBM_plot, cmap_cbm))]
+    ax.band_surfaces = []
+    ax.k_labels = []
     
     # Enhanced contour projections (only if enabled)
     if SHOW_FERMI_PROJECTION:
@@ -708,8 +765,8 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
                 print(f"    Warning: Contour projection failed: {e}")
     
     # FIXED: Always show x-label, improved axis labels
-    ax.set_xlabel(K_LABELS[0], fontdict=font, labelpad=10)
-    ax.set_ylabel(K_LABELS[1], fontdict=font, labelpad=10)  
+    ax.set_xlabel(K_LABELS[0], fontdict=font, labelpad=18)
+    ax.set_ylabel(K_LABELS[1], fontdict=font, labelpad=18)  
     ax.set_zlabel(r'Energy (eV)', fontdict=font, labelpad=20)  # Increased labelpad to avoid overlap
     
     # Get data ranges for proper tick spacing
@@ -765,14 +822,16 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
             gamma_cbm = CBM_mesh[gamma_idx]
             
             # Mark gamma point on the projection plane
-            ax.scatter([gamma_kx], [gamma_ky], [fermi_level], 
+            gamma_marker = ax.scatter([gamma_kx], [gamma_ky], [fermi_level], 
                       color='black', s=100, marker='x', linewidth=3,
                       zorder=20, alpha=1.0)
             
             # Add gamma label with better positioning
-            ax.text(gamma_kx + 0.02, gamma_ky + 0.02, fermi_level,
+            gamma_label = ax.text(gamma_kx + 0.02, gamma_ky + 0.02, fermi_level,
                    r'$\Gamma$', fontsize=14, ha='left', va='bottom', 
                    weight='bold', color='black')
+            ax.k_labels = [(gamma_marker, (gamma_kx, gamma_ky, fermi_level)),
+                           (gamma_label, (gamma_kx, gamma_ky, fermi_level))]
             
             print(f"  Gamma point marked at k=({gamma_kx:.3f}, {gamma_ky:.3f})")
             print(f"  Gamma energies: VBM={gamma_vbm:.6f} eV, CBM={gamma_cbm:.6f} eV")
@@ -791,6 +850,14 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
     ax.yaxis.pane.set_alpha(0.02)
     ax.zaxis.pane.set_alpha(0.02)
     
+    # In a saved view along one k-axis, the numbers of that axis would lie on top of each other
+    if not GUI_MODE:
+        for axis, angle in ((ax.xaxis, azim), (ax.yaxis, azim + 90)):
+            seen_length = np.hypot(np.sin(np.radians(angle)), np.cos(np.radians(angle)) * np.sin(np.radians(elev)))
+            if seen_length < 0.2:
+                axis.set_ticklabels([])
+    
+    draw_surfaces(ax, get_limits(ax))
     return ax
 
 # Create separate publication-quality figures
@@ -920,6 +987,9 @@ if GUI_MODE:
     initial_ylim = ax.get_ylim()
     initial_zlim = ax.get_zlim()
     
+    # The energy limits have changed since the surfaces were drawn
+    draw_surfaces(ax, get_limits(ax))
+    
     # Get actual data ranges for boundary checking
     data_xlim = (np.nanmin(kx_mesh), np.nanmax(kx_mesh))
     data_ylim = (np.nanmin(ky_mesh), np.nanmax(ky_mesh))
@@ -974,12 +1044,14 @@ if GUI_MODE:
     # Function to update axis visibility based on zoom
     def update_axis_visibility():
         """Update axis ticks after zoom without trying to resize the box"""
-        set_ticks(ax, ax.get_xlim(), ax.get_ylim(), ax.get_zlim())
+        set_ticks(ax, *get_limits(ax))
+        # Cut the surfaces at the new limits, or they are drawn over the axes
+        draw_surfaces(ax, get_limits(ax))
         fig.canvas.draw_idle()
     
     def redraw_surfaces():
         """Draw the plot again, for example in another quality, and keep the current view"""
-        limits = ax.get_xlim(), ax.get_ylim(), ax.get_zlim()
+        limits = get_limits(ax)
         elev, azim, roll = ax.elev, ax.azim, ax.roll
         ax.clear()
         setup_publication_subplot(ax, elev=elev, azim=azim, show_xlabel=True, view_name="Interactive")
@@ -988,6 +1060,7 @@ if GUI_MODE:
         ax.set_ylim(limits[1])
         ax.set_zlim(limits[2])
         update_tick_format()
+        update_axis_visibility()
     
     # Key press handler
     def on_key(event):
@@ -1024,7 +1097,10 @@ if GUI_MODE:
             
             ax.set_xlim(data_xlim[0] - margin * x_range, data_xlim[1] + margin * x_range)
             ax.set_ylim(data_ylim[0] - margin * y_range, data_ylim[1] + margin * y_range)
-            ax.set_zlim(data_zlim[0] - margin * z_range, data_zlim[1] + margin * z_range)
+            if Z_RANGE is not None:
+                ax.set_zlim(Z_RANGE)
+            else:
+                ax.set_zlim(data_zlim[0] - margin * z_range, data_zlim[1] + margin * z_range)
             update_axis_visibility()
             print("Auto-fitted to data bounds")
             
@@ -1135,9 +1211,15 @@ if GUI_MODE:
         # Update the display
         update_axis_visibility()
     
+    def on_release(event):
+        """Zooming or panning with the mouse buttons changes the limits too"""
+        if ax.drawn_limits != get_limits(ax):
+            update_axis_visibility()
+    
     # Connect event handlers
     fig.canvas.mpl_connect('key_press_event', on_key)
     fig.canvas.mpl_connect('scroll_event', on_scroll)
+    fig.canvas.mpl_connect('button_release_event', on_release)
     
     # Add custom save button to toolbar
     # Position the button
