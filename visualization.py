@@ -1,5 +1,6 @@
 #!/usr/bin/python
 # -*- coding:utf-8 -*-
+import os
 import numpy as np
 import matplotlib as mpl
 # GUI mode selection - MUST BE SET BEFORE IMPORTING pyplot
@@ -44,6 +45,7 @@ if GUI_MODE:
 SHOW_FERMI_PROJECTION = False  # Set to True to show contour projections on Fermi level
 
 # K-space range control (set to None to use full data range)
+# Always in fractional coordinates, as in KX.grd and KY.grd, also when the axes are in 1/Å
 KX_RANGE = None  # Example: (0.28, 0.38) to limit kx from 0.28 to 0.38
 KY_RANGE = None  # Example: (0.28, 0.38) to limit ky from 0.28 to 0.38
 
@@ -54,9 +56,17 @@ Z_TICK_DECIMALS = 1  # Number of decimal places for energy tick labels
 # Note: ticks are multiples of Z_TICK_STEP, so 0 is always a tick when it is in range.
 #       Z_TICK_STEP of 0.2 gives -0.4, -0.2, 0.0, 0.2, 0.4, 0.6 if Z_RANGE=(-0.5, 0.7)
 
-# Axis labels. KX.grd and KY.grd hold fractional coordinates, that is, multiples of the
-# reciprocal lattice vectors b1 and b2. Change the labels if your files hold other units.
-K_LABELS = (r'$k_1$ (units of $b_1$)', r'$k_2$ (units of $b_2$)')
+# Units of the k-axes
+#   'angstrom':   true k-vectors in 1/Å (including the factor 2*pi), with equal scales along kx and ky,
+#                 so that cones have their true shape. Needs the lattice of the calculation: a POSCAR
+#                 (VASP) or geometry.in (FHI-aims) in this folder. Without it, 'fractional' is used.
+#   'fractional': the numbers in KX.grd and KY.grd, that is, multiples of the reciprocal lattice
+#                 vectors b1 and b2, drawn at a right angle whatever the real angle is.
+K_UNITS = 'angstrom'
+K_LABELS = {
+    'angstrom': (r'$k_x$ (Å$^{-1}$)', r'$k_y$ (Å$^{-1}$)'),
+    'fractional': (r'$k_1$ (units of $b_1$)', r'$k_2$ (units of $b_2$)'),
+}
 
 # ============= MODIFIED SETTINGS FOR SHARP DIRAC CONES =============
 SMOOTHING_METHOD = 1  # Sharp-preserving bilateral filter
@@ -89,6 +99,54 @@ except Exception as e:
 print(f"\nInitial data shapes:")
 print(f"kx: {kx_mesh.shape}, ky: {ky_mesh.shape}")
 print(f"VBM: {VBM_mesh.shape}, CBM: {CBM_mesh.shape}")
+
+def read_lattice():
+    """Lattice vectors in Å (one per row) from POSCAR or geometry.in, and the name of the file"""
+    if os.path.exists('POSCAR'):
+        with open('POSCAR') as f:
+            lines = f.read().splitlines()
+        lattice = np.array([line.split()[:3] for line in lines[2:5]], dtype=float)
+        scale = np.array(lines[1].split()[:3] if len(lines[1].split()) >= 3 else lines[1].split()[:1], dtype=float)
+        if scale[0] < 0:  # a negative number is the volume of the cell
+            scale = (-scale / abs(np.linalg.det(lattice))) ** (1 / 3)
+        return lattice * scale, 'POSCAR'
+    if os.path.exists('geometry.in'):
+        with open('geometry.in') as f:
+            rows = [line.split() for line in f]
+        lattice = np.array([row[1:4] for row in rows if row and row[0] == 'lattice_vector'], dtype=float)
+        if lattice.shape != (3, 3):
+            raise ValueError("geometry.in does not contain three lattice vectors")
+        return lattice, 'geometry.in'
+    raise ValueError("there is no POSCAR or geometry.in in this folder")
+
+def in_plane_reciprocal_vectors(lattice):
+    """x and y components of b1 and b2 (one per row) in 1/Å, including the factor 2*pi"""
+    reciprocal = 2 * np.pi * np.linalg.inv(lattice).T
+    if np.abs(reciprocal[:2, 2]).max() > 0.01 * np.abs(reciprocal[:2]).max():
+        raise ValueError("b1 and b2 do not lie in the xy plane")
+    return reciprocal[:2, :2]
+
+# b1 and b2 for the k-axes, or None for fractional axes
+if K_UNITS not in K_LABELS:
+    raise SystemExit(f"K_UNITS must be one of {list(K_LABELS)}, not {K_UNITS!r}")
+B_VECTORS = None
+if K_UNITS == 'angstrom':
+    try:
+        lattice, lattice_file = read_lattice()
+        B_VECTORS = in_plane_reciprocal_vectors(lattice)
+        b_lengths = np.linalg.norm(B_VECTORS, axis=1)
+        b_angle = np.degrees(np.arccos(B_VECTORS[0] @ B_VECTORS[1] / b_lengths.prod()))
+        print(f"k-axes in 1/Å, with the lattice from {lattice_file}: "
+              f"|b1| = {b_lengths[0]:.4f}, |b2| = {b_lengths[1]:.4f} 1/Å, {b_angle:.1f} degrees apart")
+    except (OSError, ValueError, IndexError, np.linalg.LinAlgError) as e:
+        print(f"NOTE: the k-axes are drawn in fractional coordinates, not in 1/Å, because {e}.")
+        K_UNITS = 'fractional'
+
+def to_axis_units(k1, k2):
+    """Convert fractional coordinates to the units of the k-axes"""
+    if B_VECTORS is None:
+        return k1, k2
+    return k1 * B_VECTORS[0, 0] + k2 * B_VECTORS[1, 0], k1 * B_VECTORS[0, 1] + k2 * B_VECTORS[1, 1]
 
 def is_mesh_along_axes(kx, ky):
     """True for a 2D mesh with kx increasing along the columns and ky along the rows"""
@@ -628,6 +686,13 @@ def draw_surfaces(ax, limits):
     for artist, position in ax.k_labels:
         artist.set_visible(all(low <= value <= high for value, (low, high) in zip(position, get_limits(ax))))
 
+def set_box_shape(ax, width, height):
+    """Set the shape of the box. In 1/Å, kx and ky get the same scale, so that angles are true"""
+    spans = np.array([1.0, 1.0])
+    if B_VECTORS is not None:
+        spans = np.array([np.ptp(ax.get_xlim()), np.ptp(ax.get_ylim())])
+    ax.set_box_aspect((*(width * spans / spans.max()), height))
+
 def get_limits(ax):
     """Current limits of the three axes"""
     return ax.get_xlim(), ax.get_ylim(), ax.get_zlim()
@@ -714,6 +779,14 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
         CBM_plot = np.where(in_range, CBM_mesh, np.nan)
     del plot_params['rstride'], plot_params['cstride']
     
+    # From here on, kx_plot, ky_plot and the axis ranges are in the units of the axes
+    show_gamma = kx_min_plot <= 0 <= kx_max_plot and ky_min_plot <= 0 <= ky_max_plot
+    kx_plot, ky_plot = to_axis_units(kx_plot, ky_plot)
+    if B_VECTORS is not None:
+        shown = ~np.isnan(VBM_plot)
+        kx_min_plot, kx_max_plot = kx_plot[shown].min(), kx_plot[shown].max()
+        ky_min_plot, ky_max_plot = ky_plot[shown].min(), ky_plot[shown].max()
+    
     # Check for NaN values
     vbm_has_nan = np.any(np.isnan(VBM_plot))
     cbm_has_nan = np.any(np.isnan(CBM_plot))
@@ -765,8 +838,8 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
                 print(f"    Warning: Contour projection failed: {e}")
     
     # FIXED: Always show x-label, improved axis labels
-    ax.set_xlabel(K_LABELS[0], fontdict=font, labelpad=18)
-    ax.set_ylabel(K_LABELS[1], fontdict=font, labelpad=18)  
+    ax.set_xlabel(K_LABELS[K_UNITS][0], fontdict=font, labelpad=18)
+    ax.set_ylabel(K_LABELS[K_UNITS][1], fontdict=font, labelpad=18)  
     ax.set_zlabel(r'Energy (eV)', fontdict=font, labelpad=20)  # Increased labelpad to avoid overlap
     
     # Get data ranges for proper tick spacing
@@ -797,6 +870,8 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
     ax.set_xlim(kx_min_plot - kx_margin, kx_max_plot + kx_margin)
     ax.set_ylim(ky_min_plot - ky_margin, ky_max_plot + ky_margin)
     ax.set_zlim(z_min_val - z_margin, z_max_val + z_margin)
+    if not GUI_MODE:
+        set_box_shape(ax, 4, 3)
     
     # FIXED: Better tick parameters for proper alignment
     # Adjust pad values for better spacing
@@ -808,7 +883,7 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
     ax.view_init(elev=elev, azim=azim)
     
     # ADDED: Mark Gamma point (0,0) if it exists in the data range
-    if kx_min_plot <= 0 <= kx_max_plot and ky_min_plot <= 0 <= ky_max_plot:
+    if show_gamma:
         # Find the closest point to (0,0) in the mesh
         gamma_distances = np.sqrt(kx_mesh**2 + ky_mesh**2)
         gamma_idx = np.unravel_index(np.argmin(gamma_distances), gamma_distances.shape)
@@ -827,7 +902,8 @@ def setup_publication_subplot(ax, elev, azim, show_xlabel=True, view_name=""):
                       zorder=20, alpha=1.0)
             
             # Add gamma label with better positioning
-            gamma_label = ax.text(gamma_kx + 0.02, gamma_ky + 0.02, fermi_level,
+            offset = 0.02 if B_VECTORS is None else 0.03 * max(np.ptp(ax.get_xlim()), np.ptp(ax.get_ylim()))
+            gamma_label = ax.text(gamma_kx + offset, gamma_ky + offset, fermi_level,
                    r'$\Gamma$', fontsize=14, ha='left', va='bottom', 
                    weight='bold', color='black')
             ax.k_labels = [(gamma_marker, (gamma_kx, gamma_ky, fermi_level)),
@@ -947,12 +1023,12 @@ if GUI_MODE:
         """Apply wide or narrow view mode"""
         if mode == 'wide':
             # Wide view - equal aspect ratio
-            ax.set_box_aspect([1, 1, 1])
+            set_box_shape(ax, 1, 1)
             # Standard subplot margins
             plt.subplots_adjust(left=0.05, right=0.95, bottom=0.05, top=0.95)
         else:  # narrow
             # Narrow view - emphasize vertical (z) dimension
-            ax.set_box_aspect([0.8, 0.8, 1.2])
+            set_box_shape(ax, 0.8, 1.2)
             # Tighter margins for narrow view
             plt.subplots_adjust(left=0.02, right=0.98, bottom=0.02, top=0.98)
         
@@ -991,8 +1067,9 @@ if GUI_MODE:
     draw_surfaces(ax, get_limits(ax))
     
     # Get actual data ranges for boundary checking
-    data_xlim = (np.nanmin(kx_mesh), np.nanmax(kx_mesh))
-    data_ylim = (np.nanmin(ky_mesh), np.nanmax(ky_mesh))
+    kx_shown, ky_shown = to_axis_units(kx_mesh, ky_mesh)
+    data_xlim = (kx_shown.min(), kx_shown.max())
+    data_ylim = (ky_shown.min(), ky_shown.max())
     data_zlim = (min(np.nanmin(VBM_mesh), np.nanmin(CBM_mesh)), 
                  max(np.nanmax(VBM_mesh), np.nanmax(CBM_mesh)))
     
@@ -1345,6 +1422,7 @@ if GUI_MODE:
     print(f"GUI Interpolation: {INTERPOLATION_FACTOR}x (lower = faster interaction)")
 else:
     print(f"Save Interpolation: {INTERPOLATION_FACTOR}x (high quality)")
+print(f"Units of the k-axes: {'1/Å' if B_VECTORS is not None else 'fractional'} (KX and KY ranges below are fractional)")
 print(f"Fermi projection: {'ENABLED' if SHOW_FERMI_PROJECTION else 'DISABLED'}")
 if KX_RANGE is not None:
     print(f"KX range limited to: [{KX_RANGE[0]:.3f}, {KX_RANGE[1]:.3f}]")
